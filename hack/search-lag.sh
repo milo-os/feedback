@@ -42,7 +42,7 @@ found() {
 		metadata: {generateName: "search-lag-"},
 		spec: {query: $t, limit: 100,
 		       targetResources: [{group: "feedback.miloapis.com", version: "v1alpha1", kind: "Post"}]}}') || return 2
-	out=$(kubectl create -o json -f - <<<"$query") || return 2
+	out=$(kubectl create --validate=false -o json -f - <<<"$query") || return 2
 	denied=$(jq '.status.deniedTargetResources // [] | length' <<<"$out") || return 2
 	if ((denied > 0)); then
 		echo "search has no ready index for posts" >&2
