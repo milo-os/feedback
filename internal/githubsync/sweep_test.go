@@ -491,6 +491,23 @@ func TestSourceReconcilerInAManager(t *testing.T) {
 	name := v1.PostName(is.Org, is.Repo, is.Number)
 	rv := getPost(t, c, name).ResourceVersion
 
+	// A webhook about the whole repository asks for a sweep now.
+	searches := func() int {
+		gh.mu.Lock()
+		defer gh.mu.Unlock()
+		return gh.searches
+	}
+	before := searches()
+	if err := r.RequestSweep(ctx, src.Name); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "a requested sweep", func() error {
+		if searches() == before {
+			return errors.New("not swept yet")
+		}
+		return nil
+	})
+
 	// A spec change sweeps again straight away. Nothing about the issue
 	// changed, so its post isn't written.
 	update := func(change func(*v1.FeedbackSource)) {

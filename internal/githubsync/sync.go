@@ -43,6 +43,10 @@ type GitHub interface {
 	RateLimit(installationID int64) *github.RateLimit
 	// InstallationID returns the app's installation on org.
 	InstallationID(ctx context.Context, org string) (int64, error)
+	// IssueByNodeID finds an issue by its GraphQL node ID through the
+	// installation. It returns github.ErrNotFound when there is no such
+	// issue or the installation can't see it.
+	IssueByNodeID(ctx context.Context, installationID int64, id string) (*github.IssueRef, error)
 }
 
 // App adapts a github.App to GitHub.
@@ -65,6 +69,11 @@ func (a App) ProjectItems(ctx context.Context, org string, ids []string, statusF
 // SearchIssues implements GitHub.
 func (a App) SearchIssues(ctx context.Context, installationID int64, query, statusField string, now time.Time) ([]github.Issue, error) {
 	return a.Client(installationID).SearchIssues(ctx, query, statusField, now)
+}
+
+// IssueByNodeID implements GitHub.
+func (a App) IssueByNodeID(ctx context.Context, installationID int64, id string) (*github.IssueRef, error) {
+	return a.Client(installationID).IssueByNodeID(ctx, id)
 }
 
 // RateLimit implements GitHub.

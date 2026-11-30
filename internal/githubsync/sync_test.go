@@ -95,6 +95,10 @@ type fakeGitHub struct {
 	// unreturned are issue IDs ProjectItems leaves out, as when the project
 	// owner's installation can't find them.
 	unreturned map[string]bool
+	// installations are each org's installation, for IssueByNodeID.
+	installations map[string]int64
+	// nodeReads are the installations IssueByNodeID was called with.
+	nodeReads []int64
 }
 
 func newFakeGitHub() *fakeGitHub {
@@ -184,6 +188,21 @@ func (f *fakeGitHub) RateLimit(id int64) *github.RateLimit {
 		return f.projectRate
 	}
 	return f.rate
+}
+
+// IssueByNodeID finds an issue the installation can see by its ID. The
+// fake's installations see their own org's issues; projectInstallation
+// sees every org's.
+func (f *fakeGitHub) IssueByNodeID(_ context.Context, installationID int64, id string) (*github.IssueRef, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nodeReads = append(f.nodeReads, installationID)
+	for _, is := range f.issues {
+		if is.ID == id && (installationID == projectInstallation || f.installations[strings.ToLower(is.Org)] == installationID) {
+			return &github.IssueRef{Org: is.Org, Repo: is.Repo, Number: is.Number}, nil
+		}
+	}
+	return nil, github.ErrNotFound
 }
 
 func (f *fakeGitHub) InstallationID(_ context.Context, org string) (int64, error) {

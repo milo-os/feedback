@@ -18,9 +18,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"go.miloapis.com/feedback/internal/github"
 	v1 "go.miloapis.com/feedback/pkg/apis/feedback/v1alpha1"
@@ -62,6 +65,9 @@ type SourceReconciler struct {
 	// points left, it waits for the limit to reset. Defaults to
 	// DefaultMinRateLimit.
 	MinRateLimit int
+
+	// sweeps carries requests for a sweep now, from RequestSweep.
+	sweeps chan event.TypedGenericEvent[*v1.FeedbackSource]
 
 	mu sync.Mutex
 	// unwritten holds, by source name, the status of a finished sweep that
@@ -425,12 +431,31 @@ func truncate(s string, n int) string {
 
 func utf8RuneStart(b byte) bool { return b&0xC0 != 0x80 }
 
+// RequestSweep asks for a sweep of the named source as soon as the one
+// running, if any, finishes. Requests for a source that is already waiting
+// to be swept are merged. It needs SetupWithManager first.
+func (r *SourceReconciler) RequestSweep(ctx context.Context, name string) error {
+	if r.sweeps == nil {
+		return errors.New("the sweep isn't set up")
+	}
+	ev := event.TypedGenericEvent[*v1.FeedbackSource]{Object: &v1.FeedbackSource{ObjectMeta: metav1.ObjectMeta{Name: name}}}
+	select {
+	case r.sweeps <- ev:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // SetupWithManager sweeps each FeedbackSource when it is created or its spec
-// changes, and then every Interval. Sources are swept one at a time.
+// changes, when RequestSweep asks, and then every Interval. Sources are
+// swept one at a time.
 func (r *SourceReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.sweeps = make(chan event.TypedGenericEvent[*v1.FeedbackSource], 16)
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("feedback-source-sweep").
 		For(&v1.FeedbackSource{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		WatchesRawSource(source.Channel(r.sweeps, &handler.TypedEnqueueRequestForObject[*v1.FeedbackSource]{})).
 		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
 		Complete(r)
 }

@@ -641,3 +641,42 @@ func TestTruncatedListsAreLogged(t *testing.T) {
 		t.Errorf("logged %q, want one line about the labels", logged)
 	}
 }
+
+func TestIssueByNodeID(t *testing.T) {
+	f, app := newFake(t)
+	c := app.Client(7)
+	f.graphql = func(w http.ResponseWriter, _ string, vars map[string]any) {
+		switch vars["id"] {
+		case "I_912":
+			respond(w, map[string]any{"data": map[string]any{"node": map[string]any{
+				"number": 912, "repository": map[string]any{"name": "enhancements", "owner": map[string]any{"login": "datum-cloud"}},
+			}}})
+		case "PR_1":
+			// A node of another type matches no fragment.
+			respond(w, map[string]any{"data": map[string]any{"node": map[string]any{}}})
+		case "gone":
+			respond(w, map[string]any{
+				"data":   map[string]any{"node": nil},
+				"errors": []any{map[string]any{"type": "NOT_FOUND", "path": []any{"node"}, "message": "Could not resolve to a node"}},
+			})
+		default:
+			respond(w, map[string]any{"data": nil, "errors": []any{map[string]any{"type": "FORBIDDEN", "message": "nope"}}})
+		}
+	}
+	ctx := context.Background()
+	ref, err := c.IssueByNodeID(ctx, "I_912")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *ref != (IssueRef{Org: "datum-cloud", Repo: "enhancements", Number: 912}) {
+		t.Errorf("IssueByNodeID() = %+v", ref)
+	}
+	for _, id := range []string{"PR_1", "gone"} {
+		if _, err := c.IssueByNodeID(ctx, id); !errors.Is(err, ErrNotFound) {
+			t.Errorf("IssueByNodeID(%s) error = %v, want ErrNotFound", id, err)
+		}
+	}
+	if _, err := c.IssueByNodeID(ctx, "forbidden"); err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("IssueByNodeID(forbidden) error = %v, want a non-NotFound error", err)
+	}
+}
