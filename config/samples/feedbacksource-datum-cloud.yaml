@@ -13,6 +13,7 @@ spec:
       issueTypes: ["Enhancement", "Feedback", "Bug"]
       labels: ["Build", "Deliver", "Connect", "Platform Features"]
       excludeLabels: ["feedback:hide"]
+      excludeClosedIssueTypes: ["Bug"]
     project:
       owner: datum-cloud
       number: 22
