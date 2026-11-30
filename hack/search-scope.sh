@@ -58,7 +58,7 @@ search() {
 		metadata: {generateName: "search-scope-"},
 		spec: {query: $t, limit: 100,
 		       targetResources: [{group: "feedback.miloapis.com", version: "v1alpha1", kind: "Post"}]}}')
-	out=$(KUBECONFIG=$1 kubectl create -o json -f - <<<"$query") || return 1
+	out=$(KUBECONFIG=$1 kubectl create --validate=false -o json -f - <<<"$query") || return 1
 	if [[ $(jq '.status.deniedTargetResources // [] | length' <<<"$out") != 0 ]]; then
 		echo "search has no ready index for posts" >&2
 		return 1
