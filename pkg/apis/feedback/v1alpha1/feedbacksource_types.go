@@ -104,6 +104,13 @@ type IssueSelector struct {
 	// +listType=set
 	// +kubebuilder:validation:items:Pattern=`^[^"]+$`
 	ExcludeLabels []string `json:"excludeLabels,omitempty"`
+	// ExcludeClosedIssueTypes lists issue types that stop being posts once
+	// the issue is closed, whatever else selects them. A post whose issue
+	// closes is removed by the next sync.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:items:Pattern=`^[^"]+$`
+	ExcludeClosedIssueTypes []string `json:"excludeClosedIssueTypes,omitempty"`
 }
 
 // ProjectRef identifies a GitHub ProjectV2 and the fields the service uses.
