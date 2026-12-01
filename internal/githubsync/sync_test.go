@@ -687,7 +687,11 @@ func TestSyncBatchWithAFailure(t *testing.T) {
 			return c.Apply(ctx, obj, opts...)
 		},
 	})
-	s := newSyncer(c, newFakeGitHub())
+	gh := newFakeGitHub()
+	for _, is := range []*github.Issue{a, b, d} {
+		gh.put(is)
+	}
+	s := newSyncer(c, gh)
 	results, err := s.Sync(context.Background(), testSource(), []*github.Issue{a, b, d})
 	if err == nil || !strings.Contains(err.Error(), broken) || !slices.Equal(results, []Result{Created, "", Created}) {
 		t.Errorf("Sync() = %v, %v; want the others created and an error for %s", results, err, broken)
@@ -702,9 +706,11 @@ func TestSyncBatchWithAFailure(t *testing.T) {
 // webhook's read.
 func TestSyncSkipsOlderReads(t *testing.T) {
 	c := milo(t)
-	s := newSyncer(c, newFakeGitHub())
+	gh := newFakeGitHub()
+	s := newSyncer(c, gh)
 	src := testSource()
 	is := testIssue(t, 1)
+	gh.put(is)
 	name := v1.PostName(is.Org, is.Repo, is.Number)
 	run := func(is *github.Issue, want Result) {
 		t.Helper()
@@ -735,9 +741,11 @@ func TestSyncSkipsOlderReads(t *testing.T) {
 // exists, applying it reports Updated, not Created.
 func TestSyncCreateWhenThePostExists(t *testing.T) {
 	c := milo(t)
-	s := newSyncer(c, newFakeGitHub())
+	gh := newFakeGitHub()
+	s := newSyncer(c, gh)
 	src := testSource()
 	is := testIssue(t, 1)
+	gh.put(is)
 	res, err := s.Sync(context.Background(), src, []*github.Issue{is})
 	if err != nil || res[0] != Created {
 		t.Fatalf("Sync() = %v, %v", res, err)
@@ -745,12 +753,58 @@ func TestSyncCreateWhenThePostExists(t *testing.T) {
 	s.Reader = notFoundReader{}
 	changed := *is
 	changed.Title = "Renamed"
+	gh.put(&changed)
 	if res, err = s.Sync(context.Background(), src, []*github.Issue{&changed}); err != nil || res[0] != Updated {
 		t.Errorf("Sync() with a stale read = %v, %v; want updated", res, err)
 	}
 	if p := getPost(t, c, v1.PostName(is.Org, is.Repo, is.Number)); p.Status.Title != "Renamed" {
 		t.Errorf("title = %q", p.Status.Title)
 	}
+}
+
+// staleReader is a cache that still has post after it was deleted.
+type staleReader struct {
+	client.Reader
+	post *v1.Post
+}
+
+func (r staleReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if p, ok := obj.(*v1.Post); ok && key.Name == r.post.Name {
+		r.post.DeepCopyInto(p)
+		return nil
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+// TestSyncStaleCacheKeepsRemovals: after this process removes a post, a
+// cache that still has it doesn't let search results apply to it, which
+// would create it again.
+func TestSyncStaleCacheKeepsRemovals(t *testing.T) {
+	c := milo(t)
+	gh := newFakeGitHub()
+	s := newSyncer(c, gh)
+	src := testSource()
+	is := testIssue(t, 1)
+	gh.put(is)
+	name := v1.PostName(is.Org, is.Repo, is.Number)
+	syncIssue(t, s, src, is, Created)
+	cached := getPost(t, c, name)
+
+	public := *is
+	private := *is
+	private.Visibility = "private"
+	gh.put(&private)
+	syncIssue(t, s, src, is, Deleted)
+	wantGone(t, c, name)
+
+	// Search returns the issue as it was just before it went private.
+	public.Title, public.State, public.UpdatedAt = "Renamed", "closed", is.UpdatedAt.Add(time.Minute)
+	s.Reader = staleReader{Reader: c, post: cached}
+	res, err := s.Sync(context.Background(), src, []*github.Issue{&public})
+	if err != nil || res[0] != Skipped {
+		t.Fatalf("Sync() = %v, %v; want skipped", res, err)
+	}
+	wantGone(t, c, name)
 }
 
 // notFoundReader is a cache that hasn't seen anything yet.

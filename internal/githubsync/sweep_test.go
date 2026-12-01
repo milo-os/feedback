@@ -494,6 +494,40 @@ func TestSweepKeepsRemovals(t *testing.T) {
 	getPost(t, c, name)
 }
 
+// TestSweepInANewProcess: a new sync process, with nothing remembered,
+// gets search results that still show an issue public after its
+// repository was made private and its post removed. The post stays absent.
+func TestSweepInANewProcess(t *testing.T) {
+	c := milo(t)
+	gh := newFakeGitHub()
+	src := sweepSource(t, c)
+	is := sweepIssue(t, src, "enhancements", 1)
+	gh.put(is)
+	name := v1.PostName(is.Org, is.Repo, is.Number)
+	syncIssue(t, newSyncer(c, gh), src, is, Created)
+
+	public := *is
+	private := *is
+	private.Visibility = "private"
+	gh.put(&private)
+	gh.lagging = map[string]github.Issue{key(is.Org, is.Repo, is.Number): public}
+	syncIssue(t, newSyncer(c, gh), src, is, Deleted)
+
+	s := newSyncer(c, gh)
+	reads := gh.issueReads
+	res, err := s.Sync(context.Background(), src, []*github.Issue{&public})
+	if err != nil || res[0] != Skipped {
+		t.Fatalf("Sync() = %v, %v; want skipped", res, err)
+	}
+	wantGone(t, c, name)
+	if gh.issueReads != reads+1 {
+		t.Errorf("read the issue %d times, want once", gh.issueReads-reads)
+	}
+
+	reconcileSource(t, &SourceReconciler{Client: c, Syncer: newSyncer(c, gh), Interval: 7 * time.Minute}, src)
+	wantGone(t, c, name)
+}
+
 // TestSyncLocksEachPost holds a post's lock and checks a sync of it waits
 // for it, while a sync of another post doesn't.
 func TestSyncLocksEachPost(t *testing.T) {

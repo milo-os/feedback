@@ -102,8 +102,9 @@ type Syncer struct {
 }
 
 // RemovedTTL is how long a decision that a post shouldn't exist makes
-// syncs from searches re-read its issue before writing it. Search results
-// can be as old as a sweep, and GitHub's search index lags behind changes.
+// syncs from searches re-read its issue before writing it, even when the
+// cache still has the post. Search results can be as old as a sweep, and
+// GitHub's search index lags behind changes.
 const RemovedTTL = time.Hour
 
 type postLock struct {
@@ -314,11 +315,21 @@ func kept(res Result) bool {
 // returned joined.
 //
 // The issues may be older than what other syncs have since read, and
-// GitHub's search index lags behind changes. So a post a read decided
-// shouldn't exist, within RemovedTTL, isn't written from them: its issue is
-// read again, as SyncIssue does, and that read decides. Each post's sync
-// holds its lock, so another sync can't land between that check and the
-// write.
+// GitHub's search index lags behind changes: an issue whose repository was
+// just made private can still be returned as public. So a post is never
+// created from them. When the post doesn't exist, its issue is read again,
+// as SyncIssue does, and that read decides; nothing has to be remembered
+// for that, so it holds in a new process too. New posts are rare, so this
+// costs few reads.
+//
+// The reader is a cache, which can still have a post this process has
+// just deleted, and applying to it would create it again. So a post a read
+// decided shouldn't exist, within RemovedTTL, is re-read the same way even
+// when the cache has it. A new process's cache starts from a list of the
+// posts, so it can't have one deleted before then.
+//
+// Each post's sync holds its lock, so another sync can't land between
+// these checks and the write.
 func (s *Syncer) Sync(ctx context.Context, src *v1.FeedbackSource, issues []*github.Issue) ([]Result, error) {
 	return s.sync(ctx, src, issues, false, "")
 }
@@ -420,15 +431,15 @@ func (s *Syncer) syncOne(ctx context.Context, src *v1.FeedbackSource, is *github
 		logf.FromContext(ctx).V(1).Info("Reading again an issue whose post was removed", "post", name)
 		return s.syncIssue(ctx, src, is.Repo, is.Number)
 	}
-	res, err := s.write(ctx, src, is, name)
+	res, err := s.write(ctx, src, is, name, fresh)
 	if fresh && kept(res) {
 		s.clearRemoved(name)
 	}
 	return res, err
 }
 
-// write makes post name match is.
-func (s *Syncer) write(ctx context.Context, src *v1.FeedbackSource, is *github.Issue, name string) (Result, error) {
+// write makes post name match is. fresh is as for sync.
+func (s *Syncer) write(ctx context.Context, src *v1.FeedbackSource, is *github.Issue, name string, fresh bool) (Result, error) {
 	var post v1.Post
 	err := s.reader().Get(ctx, client.ObjectKey{Name: name}, &post)
 	exists := err == nil
@@ -447,6 +458,12 @@ func (s *Syncer) write(ctx context.Context, src *v1.FeedbackSource, is *github.I
 			return Skipped, nil
 		}
 		return s.remove(ctx, name, why)
+	}
+	if !exists && !fresh {
+		// Only a current read creates a post: search may still return an
+		// issue that is no longer public.
+		logf.FromContext(ctx).V(1).Info("Reading a new post's issue before creating it", "post", name)
+		return s.syncIssue(ctx, src, is.Repo, is.Number)
 	}
 	want := Desired(&src.Spec, is)
 	if !exists {
