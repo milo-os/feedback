@@ -61,6 +61,14 @@ func reconcileSource(t *testing.T, r *SourceReconciler, src *v1.FeedbackSource) 
 	return res, &got
 }
 
+// sweepNow reconciles the source with a full sweep due, as RequestSweep
+// asks for one. A plain reconcile right after a sweep has nothing due.
+func sweepNow(t *testing.T, r *SourceReconciler, src *v1.FeedbackSource) (ctrl.Result, *v1.FeedbackSource) {
+	t.Helper()
+	r.request(src.Name)
+	return reconcileSource(t, r, src)
+}
+
 func TestSweep(t *testing.T) {
 	c := milo(t)
 	gh := newFakeGitHub()
@@ -135,7 +143,7 @@ func TestSweep(t *testing.T) {
 	// good reconcile stay.
 	gh.searchErr = errors.New("GitHub GraphQL: 502 Bad Gateway")
 	r.Retry = 45 * time.Second
-	res, got = reconcileSource(t, r, src)
+	res, got = sweepNow(t, r, src)
 	if res.RequeueAfter != 45*time.Second {
 		t.Errorf("RequeueAfter = %v, want the retry", res.RequeueAfter)
 	}
@@ -262,7 +270,7 @@ func TestSweepLeavesMergedPosts(t *testing.T) {
 	gh.mu.Lock()
 	gh.issues[old] = &gone
 	gh.mu.Unlock()
-	_, got = reconcileSource(t, r, src)
+	_, got = sweepNow(t, r, src)
 	wantGone(t, c, v1.PostName(moved.Org, moved.Repo, moved.Number))
 	wantGone(t, c, v1.PostName(is.Org, is.Repo, is.Number))
 	if ready := meta.FindStatusCondition(got.Status.Conditions, v1.FeedbackSourceConditionReady); ready == nil || ready.Status != metav1.ConditionTrue {
@@ -298,9 +306,10 @@ func TestSweepStatusStuck(t *testing.T) {
 			t.Fatalf("reconcile %d: RequeueAfter = %v; it would never run again", i, res.RequeueAfter)
 		}
 	}
-	// The last reconcile came after the next sweep was due, so it swept.
-	if gh.searches != 2*len(SearchQueries(&src.Spec.GitHub)) {
-		t.Errorf("searches = %d, want two sweeps' worth", gh.searches)
+	// The last reconcile came after the next sweep was due, so it swept:
+	// a full sweep, then an incremental one with a single search.
+	if gh.searches != len(SearchQueries(&src.Spec.GitHub))+1 {
+		t.Errorf("searches = %d, want a full and an incremental sweep's worth", gh.searches)
 	}
 }
 
@@ -482,7 +491,7 @@ func TestSweepKeepsRemovals(t *testing.T) {
 	wantGone(t, c, name)
 
 	// Later sweeps still find the issue public in search.
-	reconcileSource(t, r, src)
+	sweepNow(t, r, src)
 	wantGone(t, c, name)
 
 	// Once the repository is public again, the next sweep brings it back.
@@ -490,7 +499,7 @@ func TestSweepKeepsRemovals(t *testing.T) {
 	gh.mu.Lock()
 	gh.lagging = nil
 	gh.mu.Unlock()
-	reconcileSource(t, r, src)
+	sweepNow(t, r, src)
 	getPost(t, c, name)
 }
 
@@ -656,6 +665,25 @@ func TestSourceReconcilerInAManager(t *testing.T) {
 	})
 	if got := getPost(t, c, name).ResourceVersion; got != rv {
 		t.Errorf("a second sweep of an unchanged issue wrote its post: %s -> %s", rv, got)
+	}
+
+	// A resync request runs a full sweep, once.
+	before = searches()
+	update(func(s *v1.FeedbackSource) {
+		s.Annotations = map[string]string{v1.AnnotationResyncRequestedAt: "2026-10-08T12:00:00Z"}
+	})
+	eventually(t, "a resync", func() error {
+		var got v1.FeedbackSource
+		if err := c.Get(ctx, types.NamespacedName{Name: src.Name}, &got); err != nil {
+			return err
+		}
+		if sw := got.Status.Sweeps; sw == nil || sw.ResyncRequestedAt != "2026-10-08T12:00:00Z" {
+			return errors.New("not resynced yet")
+		}
+		return nil
+	})
+	if searches() == before {
+		t.Error("the resync didn't search")
 	}
 
 	// The issue's repository is now excluded, so its post goes.

@@ -256,7 +256,11 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               lastReconcile:
-                description: LastReconcile describes the last completed reconcile.
+                description: |-
+                  LastReconcile describes the last search sweep, full or incremental,
+                  to finish. Its postsSynced counts the posts of the issues that sweep
+                  found: every included issue for a full sweep, only those updated
+                  since the last one for an incremental sweep.
                 properties:
                   completedAt:
                     format: date-time
@@ -284,6 +288,61 @@ spec:
                 required:
                 - remaining
                 - resetAt
+                type: object
+              sweeps:
+                description: |-
+                  Sweeps records feedback-sync's sweeps of the source, which decide
+                  when each kind is next due.
+                properties:
+                  fullGeneration:
+                    description: |-
+                      FullGeneration is the generation of the spec the last full sweep
+                      used. A spec change runs a full sweep.
+                    format: int64
+                    type: integer
+                  lastFull:
+                    description: |-
+                      LastFull is the last full sweep to finish: a search for every issue
+                      the source includes, and a re-read of each of the org's posts it
+                      didn't find, removing those that no longer match.
+                    properties:
+                      completedAt:
+                        format: date-time
+                        type: string
+                      postsSynced:
+                        format: int32
+                        type: integer
+                    required:
+                    - completedAt
+                    type: object
+                  lastReactions:
+                    description: "LastReactions is the last \U0001F44D sweep to finish.
+                      Its postsSynced counts\nthe open posts it checked."
+                    properties:
+                      completedAt:
+                        format: date-time
+                        type: string
+                      postsSynced:
+                        format: int32
+                        type: integer
+                    required:
+                    - completedAt
+                    type: object
+                  resyncRequestedAt:
+                    description: |-
+                      ResyncRequestedAt is the last value of the
+                      feedback.miloapis.com/resync-requested-at annotation a full sweep
+                      handled. A different value runs another.
+                    type: string
+                  updatedSince:
+                    description: |-
+                      UpdatedSince is when the last search sweep that synced everything it
+                      found started. The next incremental sweep searches for issues updated
+                      since then, less an overlap for clock skew and search lag. A sweep
+                      that failed to sync some issues leaves it alone, so they are found
+                      again.
+                    format: date-time
+                    type: string
                 type: object
             type: object
         type: object

@@ -29,6 +29,10 @@ import (
 // needs a manager of its own, and none may share one with the operator.
 const FieldManager = "feedback-sync"
 
+// ReactionsFieldManager is the field manager the 👍 sweep applies a post's
+// status.votes.github and githubReactions with.
+const ReactionsFieldManager = "feedback-sync-reactions"
+
 // GitHub is what Syncer reads from GitHub.
 type GitHub interface {
 	// Issue reads one issue through the installation. It returns
@@ -49,6 +53,13 @@ type GitHub interface {
 	// installation. It returns github.ErrNotFound when there is no such
 	// issue or the installation can't see it.
 	IssueByNodeID(ctx context.Context, installationID int64, id string) (*github.IssueRef, error)
+	// IssueSummaries reads the state, update time and 👍 count of issues
+	// through the installation, in the order of refs. An issue GitHub
+	// didn't return is nil.
+	IssueSummaries(ctx context.Context, installationID int64, refs []github.IssueRef) ([]*github.IssueSummary, error)
+	// ThumbsUp reads an issue's 👍 reactions through the installation. It
+	// returns github.ErrNotFound as Issue does.
+	ThumbsUp(ctx context.Context, installationID int64, owner, repo string, number int32) (*github.Reactions, error)
 }
 
 // App adapts a github.App to GitHub.
@@ -76,6 +87,16 @@ func (a App) SearchIssues(ctx context.Context, installationID int64, query, stat
 // IssueByNodeID implements GitHub.
 func (a App) IssueByNodeID(ctx context.Context, installationID int64, id string) (*github.IssueRef, error) {
 	return a.Client(installationID).IssueByNodeID(ctx, id)
+}
+
+// IssueSummaries implements GitHub.
+func (a App) IssueSummaries(ctx context.Context, installationID int64, refs []github.IssueRef) ([]*github.IssueSummary, error) {
+	return a.Client(installationID).IssueSummaries(ctx, refs)
+}
+
+// ThumbsUp implements GitHub.
+func (a App) ThumbsUp(ctx context.Context, installationID int64, owner, repo string, number int32) (*github.Reactions, error) {
+	return a.Client(installationID).ThumbsUp(ctx, owner, repo, number)
 }
 
 // RateLimit implements GitHub.

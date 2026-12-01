@@ -143,13 +143,54 @@ type FeedbackSourceStatus struct {
 	// +optional
 	LastWebhookAt *metav1.Time `json:"lastWebhookAt,omitempty"`
 
-	// LastReconcile describes the last completed reconcile.
+	// LastReconcile describes the last search sweep, full or incremental,
+	// to finish. Its postsSynced counts the posts of the issues that sweep
+	// found: every included issue for a full sweep, only those updated
+	// since the last one for an incremental sweep.
 	// +optional
 	LastReconcile *ReconcileStatus `json:"lastReconcile,omitempty"`
 
 	// RateLimit is the GitHub rate limit for this installation.
 	// +optional
 	RateLimit *RateLimitStatus `json:"rateLimit,omitempty"`
+
+	// Sweeps records feedback-sync's sweeps of the source, which decide
+	// when each kind is next due.
+	// +optional
+	Sweeps *SweepStatus `json:"sweeps,omitempty"`
+}
+
+// SweepStatus records the sweeps feedback-sync runs over a source.
+type SweepStatus struct {
+	// UpdatedSince is when the last search sweep that synced everything it
+	// found started. The next incremental sweep searches for issues updated
+	// since then, less an overlap for clock skew and search lag. A sweep
+	// that failed to sync some issues leaves it alone, so they are found
+	// again.
+	// +optional
+	UpdatedSince *metav1.Time `json:"updatedSince,omitempty"`
+
+	// LastFull is the last full sweep to finish: a search for every issue
+	// the source includes, and a re-read of each of the org's posts it
+	// didn't find, removing those that no longer match.
+	// +optional
+	LastFull *ReconcileStatus `json:"lastFull,omitempty"`
+
+	// FullGeneration is the generation of the spec the last full sweep
+	// used. A spec change runs a full sweep.
+	// +optional
+	FullGeneration int64 `json:"fullGeneration,omitempty"`
+
+	// LastReactions is the last 👍 sweep to finish. Its postsSynced counts
+	// the open posts it checked.
+	// +optional
+	LastReactions *ReconcileStatus `json:"lastReactions,omitempty"`
+
+	// ResyncRequestedAt is the last value of the
+	// feedback.miloapis.com/resync-requested-at annotation a full sweep
+	// handled. A different value runs another.
+	// +optional
+	ResyncRequestedAt string `json:"resyncRequestedAt,omitempty"`
 }
 
 // ReconcileStatus describes a completed reconcile.
@@ -174,6 +215,10 @@ type FeedbackSourceList struct {
 
 	Items []FeedbackSource `json:"items"`
 }
+
+// AnnotationResyncRequestedAt on a FeedbackSource asks feedback-sync for a
+// full sweep. Each new value, such as the time it was set, runs one.
+const AnnotationResyncRequestedAt = "feedback.miloapis.com/resync-requested-at"
 
 // FeedbackSource conditions and their reasons, written by feedback-sync.
 const (

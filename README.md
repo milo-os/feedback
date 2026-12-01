@@ -59,7 +59,7 @@ decided on a `SubmissionReview`.
 
 - **Admission** (`vote` webhook). A vote or follow needs a post that exists, isn't hidden and isn't merged. A vote also needs a verified email address.
 - **`vote` reconciler.** It follows the post for each new voter, then sets `status.subscribed` so a follow the voter deletes isn't recreated. It records the voter's organizations and linked GitHub username in the vote's status; these Milo lookups are best effort. Votes on a deleted post are marked with `feedback.miloapis.com/orphaned-at` and deleted after 30 days unless the post returns.
-- **`post-votes` reconciler.** It counts a post's votes from the cache (indexed by `spec.postRef.name`) and applies `status.votes.{total,datum,linked,trendingScore}` with server-side apply as `feedback-operator`. `github` and `githubReactions` belong to `feedback-sync`. `total = datum + github - linked`, where `linked` counts people whose 👍 comes from the GitHub account linked to their vote. Posts with a trending score are re-tallied hourly as votes age.
+- **`post-votes` reconciler.** It counts a post's votes from the cache (indexed by `spec.postRef.name`) and applies `status.votes.{total,datum,linked,trendingScore}` with server-side apply as `feedback-operator`. `github` and `githubReactions` belong to feedback-sync's 👍 sweep (`feedback-sync-reactions`). `total = datum + github - linked`, where `linked` counts people whose 👍 comes from the GitHub account linked to their vote. Posts with a trending score are re-tallied hourly as votes age.
 - **`merge` reconciler.** When `status.mergedInto` is set, it gives each voter and follower the same on the target post, unless they already have one, and deletes the old one.
 
 ## Submissions
@@ -79,13 +79,46 @@ into posts, as the "Datum Cloud Feedback" GitHub App. Each `FeedbackSource`
 names one org and its installation, and is named after the org, so there is
 one per org: a sweep treats every post of its org as its own.
 
-- **Sweep.** Each source is swept when it is created or its spec changes, and
-  then every `--sweep-interval` (10 minutes). A sweep runs two GraphQL
-  searches, one for the source's issue types and one for its labels, then
-  syncs every issue found. It re-reads each of the org's posts the searches
-  didn't return before deleting any, since search lags and can miss issues.
-  With fewer than `--min-rate-limit` GitHub API points left, it waits for the
-  limit to reset.
+- **Sweeps.** Three kinds of sweep catch whatever webhooks miss. The time
+  each last ran is on the source's `status.sweeps`, so the schedule
+  survives restarts. With fewer than `--min-rate-limit` GitHub API points
+  left on an installation a sweep spends, a sweep waits for the limit to
+  reset, and a rate limit from GitHub stops it until GitHub's retry time.
+  - **Incremental**, every `--sweep-interval` (10 minutes): one GraphQL
+    search for the org's public issues updated since the last search sweep
+    started, less `--sweep-overlap` (5 minutes) for clock skew and search
+    lag (`status.sweeps.updatedSince`). It searches the whole org, not just
+    the source's issue types and labels, so an issue that lost its label is
+    found and its post removed; issues that don't match and have no post
+    are skipped. A sweep that fails to sync some issues leaves
+    `updatedSince` where it was, so the next one finds them again.
+  - **Full**, every `--full-sweep-interval` (24 hours), when the source is
+    created or its spec changes, when a webhook asks for one, and when the
+    `feedback.miloapis.com/resync-requested-at` annotation gets a new
+    value. It runs two searches, one for the source's issue types and one
+    for its labels, syncs every issue found, and re-reads each of the
+    org's posts the searches didn't return before deleting any, since
+    search lags and can miss issues. A full sweep also runs instead of an
+    incremental one until a search sweep has synced everything it found.
+  - **👍**, every `--reactions-sweep-interval` (30 minutes), with a search
+    sweep: it reads the state, update time and 👍 count of each open post's
+    issue, 100 per query. A post whose issue was updated since its last
+    sync, closed, transferred or not returned is re-synced through
+    `SyncIssue`. Reactor logins are read only when the count differs from
+    the post's `status.votes.github`, and applied with `githubReactions` as
+    `feedback-sync-reactions`. Posts planned or picked up (`planning`,
+    `on-deck`, `in-progress`) have their project Status read too, since a
+    Status change doesn't move the issue's update time, and are re-synced
+    when it maps to another state.
+
+  To resync a source now:
+
+  ```bash
+  kubectl annotate feedbacksource datum-cloud --overwrite \
+    feedback.miloapis.com/resync-requested-at="$(date -u +%FT%TZ)"
+  ```
+
+  `status.sweeps.resyncRequestedAt` shows the last value handled.
 - **Per item.** `githubsync.Syncer.SyncIssue` re-reads one issue and makes
   its post match. Sweeps and webhooks both use it.
 - **Filter.** An issue is included when it has any of the source's issue
@@ -104,8 +137,11 @@ one per org: a sweep treats every post of its org as its own.
   deleted; the operator keeps its votes for 30 days. A transferred issue's
   old post is closed and marked merged into the post for its new location,
   so the operator moves its votes and follows there.
-- **Status.** Each source's `Ready` condition, `lastReconcile` and
-  `rateLimit` are applied as `feedback-sync`. `lastWebhookAt` is applied
+- **Status.** Each source's `Ready` condition, `lastReconcile` (the last
+  search sweep, full or incremental), `rateLimit` and `sweeps` are applied
+  as `feedback-sync`. `feedback_sync_sweeps_total{source,kind,result}`
+  counts sweeps by kind (`full`, `incremental`, `reactions`) and result
+  (`ok`, `items_failed`, `failed`, `rate_limited`). `lastWebhookAt` is applied
   as `feedback-sync-webhook`, at most once a minute, when a webhook for the
   source is handled.
 
@@ -142,7 +178,7 @@ deliveries on `POST /webhook`, and does no more than it must:
   each source's installation in turn, starting with the sender's, since the
   datum-cloud project holds milo-os issues too. A repository made private
   or public, renamed, transferred, archived or deleted, or a label renamed
-  or deleted, starts a sweep of the source. Milestones and discussions wait
+  or deleted, starts a full sweep of the source. Milestones and discussions wait
   for releases and changelog sync. A failed event is redelivered after
   15 seconds, doubling to 5 minutes, or after a rate limit resets, until
   the consumer's `maxDeliver`; the next sweep syncs whatever is left.

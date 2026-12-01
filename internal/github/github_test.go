@@ -680,3 +680,120 @@ func TestIssueByNodeID(t *testing.T) {
 		t.Errorf("IssueByNodeID(forbidden) error = %v, want a non-NotFound error", err)
 	}
 }
+
+// TestIssueSummaries reads 100 issues per query by alias, and leaves a nil
+// for an issue that isn't returned.
+func TestIssueSummaries(t *testing.T) {
+	f, app := newFake(t)
+	var batches []int
+	f.graphql = func(w http.ResponseWriter, q string, vars map[string]any) {
+		n := len(vars) / 3
+		batches = append(batches, n)
+		data := map[string]any{}
+		var errs []any
+		for i := range n {
+			alias := "i" + strconv.Itoa(i)
+			if !strings.Contains(q, alias+": repository(owner: $o"+strconv.Itoa(i)) {
+				t.Errorf("query has no alias %s", alias)
+			}
+			repo, num := vars["r"+strconv.Itoa(i)].(string), int(vars["n"+strconv.Itoa(i)].(float64))
+			switch {
+			case repo == "gone":
+				data[alias] = map[string]any{"issue": nil}
+				errs = append(errs, map[string]any{"type": "NOT_FOUND", "path": []any{alias, "issue"}, "message": "Could not resolve to an issue"})
+			case repo == "refused":
+				data[alias] = nil
+				errs = append(errs, map[string]any{"type": "FORBIDDEN", "path": []any{alias}, "message": "Resource not accessible by integration"})
+			default:
+				if repo == "moved" {
+					repo = "elsewhere"
+				}
+				data[alias] = map[string]any{"issue": map[string]any{
+					"id": fmt.Sprintf("I_%d", num), "number": num, "state": "OPEN", "updatedAt": "2026-10-01T10:00:00Z",
+					"repository": map[string]any{"name": repo, "owner": map[string]any{"login": "datum-cloud"}},
+					"reactions":  map[string]any{"totalCount": num % 7},
+				}}
+			}
+		}
+		resp := map[string]any{"data": data}
+		if len(errs) > 0 {
+			resp["errors"] = errs
+		}
+		respond(w, resp)
+	}
+	refs := []IssueRef{{Org: "datum-cloud", Repo: "gone", Number: 1}, {Org: "datum-cloud", Repo: "refused", Number: 2}, {Org: "datum-cloud", Repo: "moved", Number: 3}}
+	for i := range 147 {
+		refs = append(refs, IssueRef{Org: "datum-cloud", Repo: "enhancements", Number: int32(i + 10)})
+	}
+	got, err := app.Client(7).IssueSummaries(context.Background(), refs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(batches, []int{100, 50}) {
+		t.Errorf("batches = %v, want [100 50]", batches)
+	}
+	if len(got) != 150 || got[0] != nil || got[1] != nil {
+		t.Fatalf("IssueSummaries() = %d, first two %v %v; want 150 with the gone and refused ones nil", len(got), got[0], got[1])
+	}
+	if s := got[2]; s == nil || s.Ref.Repo != "elsewhere" {
+		t.Errorf("transferred issue = %+v, want it answered from elsewhere", s)
+	}
+	want := IssueSummary{ID: "I_149", Ref: IssueRef{Org: "datum-cloud", Repo: "enhancements", Number: 149}, State: "open",
+		UpdatedAt: time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC), ThumbsUp: 149 % 7}
+	if s := got[142]; s == nil || *s != want {
+		t.Errorf("got[142] = %+v, want %+v", s, want)
+	}
+
+	// An error that isn't about one issue fails the read.
+	f.graphql = func(w http.ResponseWriter, _ string, _ map[string]any) {
+		respond(w, map[string]any{"errors": []any{map[string]any{"type": "INTERNAL", "message": "Something went wrong"}}})
+	}
+	if _, err := app.Client(7).IssueSummaries(context.Background(), refs[:1]); err == nil {
+		t.Error("IssueSummaries() with a query error: want an error")
+	}
+}
+
+// TestThumbsUp pages through an issue's 👍, oldest first, leaving out
+// deleted accounts.
+func TestThumbsUp(t *testing.T) {
+	f, app := newFake(t)
+	at := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
+	var afters []any
+	f.graphql = func(w http.ResponseWriter, q string, vars map[string]any) {
+		if !strings.Contains(q, "content: THUMBS_UP") {
+			t.Errorf("query doesn't ask for 👍: %s", q)
+		}
+		if vars["repo"] == "gone" {
+			respond(w, map[string]any{"data": map[string]any{"repository": nil},
+				"errors": []any{map[string]any{"type": "NOT_FOUND", "message": "Could not resolve to a Repository"}}})
+			return
+		}
+		afters = append(afters, vars["after"])
+		page := map[string]any{"hasNextPage": vars["after"] == nil, "endCursor": "c1"}
+		user := map[string]any{"login": "ada"}
+		if vars["after"] != nil {
+			user = map[string]any{"login": "grace"}
+		}
+		respond(w, map[string]any{"data": map[string]any{"repository": map[string]any{"issue": map[string]any{
+			"number": 9, "repository": map[string]any{"name": "enhancements", "owner": map[string]any{"login": "datum-cloud"}},
+			"reactions": map[string]any{"totalCount": 3, "pageInfo": page, "nodes": []any{
+				map[string]any{"createdAt": at.Format(time.RFC3339), "user": user},
+				map[string]any{"createdAt": at.Format(time.RFC3339), "user": nil},
+			}},
+		}}}})
+	}
+	got, err := app.Client(7).ThumbsUp(context.Background(), "datum-cloud", "enhancements", 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afters) != 2 || afters[0] != nil || afters[1] != "c1" {
+		t.Errorf("pages after %v, want nil then c1", afters)
+	}
+	want := []Reaction{{Login: "ada", At: at}, {Login: "grace", At: at}}
+	if got.Total != 3 || !slices.Equal(got.Users, want) || got.Ref.Number != 9 {
+		t.Errorf("ThumbsUp() = %+v, want 3 in all and %v", got, want)
+	}
+	if _, err := app.Client(7).ThumbsUp(context.Background(), "datum-cloud", "gone", 1); !errors.Is(err, ErrNotFound) {
+		t.Errorf("ThumbsUp(gone) = %v, want ErrNotFound", err)
+	}
+}

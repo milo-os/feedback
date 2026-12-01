@@ -106,10 +106,20 @@ type fakeGitHub struct {
 	afterSearch func()
 	// issueReads counts Issue calls.
 	issueReads int
+	// queries are the search queries, in order.
+	queries []string
+	// reactions are each issue's 👍, by key.
+	reactions map[string][]github.Reaction
+	// summaryBatches are the sizes of IssueSummaries calls.
+	summaryBatches []int
+	// thumbsUpReads are the keys ThumbsUp read.
+	thumbsUpReads []string
+	// projectReads are the IDs ProjectItems was asked for, per call.
+	projectReads [][]string
 }
 
 func newFakeGitHub() *fakeGitHub {
-	return &fakeGitHub{issues: map[string]*github.Issue{}, projects: map[string][]github.ProjectItem{}, unindexed: map[string]bool{}, fail: map[string]error{}}
+	return &fakeGitHub{issues: map[string]*github.Issue{}, projects: map[string][]github.ProjectItem{}, unindexed: map[string]bool{}, fail: map[string]error{}, reactions: map[string][]github.Reaction{}}
 }
 
 func key(org, repo string, n int32) string {
@@ -146,6 +156,7 @@ func (f *fakeGitHub) ProjectItems(_ context.Context, org string, ids []string, _
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reads = append(f.reads, org)
+	f.projectReads = append(f.projectReads, slices.Clone(ids))
 	out := map[string][]github.ProjectItem{}
 	var inc github.IncompleteError
 	for _, id := range ids {
@@ -154,7 +165,16 @@ func (f *fakeGitHub) ProjectItems(_ context.Context, org string, ids []string, _
 			inc.IDs = append(inc.IDs, id)
 			inc.Missing++
 		case !f.unreturned[id]:
-			out[id] = f.projects[id]
+			items, ok := f.projects[id]
+			if !ok {
+				// Without an entry, the issue's own items.
+				for _, is := range f.issues {
+					if is.ID == id {
+						items = is.ProjectItems
+					}
+				}
+			}
+			out[id] = items
 		}
 	}
 	if inc.Missing > 0 {
@@ -177,16 +197,26 @@ func (f *fakeGitHub) search(query string) ([]github.Issue, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.searches++
+	f.queries = append(f.queries, query)
 	if _, ok := errors.AsType[*github.IncompleteError](f.searchErr); f.searchErr != nil && !ok {
 		return nil, f.searchErr
 	}
 	org, _, _ := strings.Cut(strings.TrimPrefix(query, "org:"), " ")
+	var since time.Time
+	if _, v, ok := strings.Cut(query, "updated:>="); ok {
+		v, _, _ = strings.Cut(v, " ")
+		t, err := time.Parse("2006-01-02T15:04:05-07:00", v)
+		if err != nil {
+			return nil, fmt.Errorf("bad updated qualifier %q: %w", v, err)
+		}
+		since = t
+	}
 	var out []github.Issue
 	for k, is := range f.issues {
 		if lag, ok := f.lagging[k]; ok {
 			is = &lag
 		}
-		if strings.EqualFold(is.Org, org) && is.Visibility == "public" && !f.unindexed[k] {
+		if strings.EqualFold(is.Org, org) && is.Visibility == "public" && !f.unindexed[k] && !is.UpdatedAt.Before(since) {
 			cp := *is
 			cp.Labels = slices.Clone(is.Labels)
 			out = append(out, cp)
@@ -222,6 +252,54 @@ func (f *fakeGitHub) IssueByNodeID(_ context.Context, installationID int64, id s
 		}
 	}
 	return nil, github.ErrNotFound
+}
+
+// IssueSummaries summarises the issues the fake has, answering for a
+// transferred one (stored under its old key) from where it is now.
+func (f *fakeGitHub) IssueSummaries(_ context.Context, installationID int64, refs []github.IssueRef) ([]*github.IssueSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if installationID == 0 {
+		return nil, fmt.Errorf("no installation")
+	}
+	out := make([]*github.IssueSummary, len(refs))
+	for start := 0; start < len(refs); start += 100 {
+		f.summaryBatches = append(f.summaryBatches, min(100, len(refs)-start))
+	}
+	for i, r := range refs {
+		k := key(r.Org, r.Repo, r.Number)
+		if err := f.fail[k]; err != nil {
+			if _, ok := errors.AsType[*github.RateLimitError](err); ok {
+				return nil, err
+			}
+			continue
+		}
+		is, ok := f.issues[k]
+		if !ok {
+			continue
+		}
+		out[i] = &github.IssueSummary{
+			ID: is.ID, Ref: github.IssueRef{Org: is.Org, Repo: is.Repo, Number: is.Number},
+			State: is.State, UpdatedAt: is.UpdatedAt, ThumbsUp: len(f.reactions[key(is.Org, is.Repo, is.Number)]),
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeGitHub) ThumbsUp(_ context.Context, installationID int64, owner, repo string, number int32) (*github.Reactions, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	k := key(owner, repo, number)
+	f.thumbsUpReads = append(f.thumbsUpReads, k)
+	if err := f.fail[k]; err != nil {
+		return nil, err
+	}
+	is, ok := f.issues[k]
+	if !ok {
+		return nil, github.ErrNotFound
+	}
+	rs := f.reactions[key(is.Org, is.Repo, is.Number)]
+	return &github.Reactions{Ref: github.IssueRef{Org: is.Org, Repo: is.Repo, Number: is.Number}, Total: len(rs), Users: slices.Clone(rs)}, nil
 }
 
 func (f *fakeGitHub) InstallationID(_ context.Context, org string) (int64, error) {
