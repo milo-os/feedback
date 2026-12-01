@@ -1,0 +1,81 @@
+# github-webhooks adds feedback-webhook, which receives the GitHub App's
+# webhooks and queues them on NATS JetStream, and has feedback-sync consume
+# them. Without it, feedback-sync only sweeps. It is written for Datum's
+# platform, like milo-integration, and needs:
+#
+#   - NATS at tls://nats.nats-system.svc.cluster.local:4222 with mutual TLS:
+#     client certificates from the `nats` ClusterIssuer, and the
+#     nats-trust-bundle ConfigMap, which trust-manager populates in
+#     namespaces labelled `infra.datum.net/inject-nats-trust-bundle: ""`.
+#   - The stream and consumer in config/nats-streams, applied where the NACK
+#     controller watches.
+#   - The webhook-secret key in the feedback-github-app Secret: the GitHub
+#     App's webhook secret.
+#   - Milo, as for milo-integration: the feedback-milo-kubeconfig ConfigMap,
+#     the datum-control-plane-trust-bundle ConfigMap and the
+#     datum-control-plane ClusterIssuer. feedback-webhook's user in Milo is
+#     system:feedback-webhook@feedback.miloapis.com (config/milo/rbac).
+#   - A public HTTPS route to the feedback-webhook Service. GitHub POSTs to
+#     /webhook.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+resources:
+  - serviceaccount.yaml
+  - deployment.yaml
+  - service.yaml
+
+patches:
+  - target:
+      kind: Deployment
+      name: feedback-sync
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --nats-url=tls://nats.nats-system.svc.cluster.local:4222
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --nats-tls-ca=/etc/nats-ca/ca.crt
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --nats-tls-cert=/etc/nats-client-tls/tls.crt
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --nats-tls-key=/etc/nats-client-tls/tls.key
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value:
+          name: nats-client-tls
+          mountPath: /etc/nats-client-tls
+          readOnly: true
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value:
+          name: nats-ca
+          mountPath: /etc/nats-ca
+          readOnly: true
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value:
+          name: nats-client-tls
+          csi:
+            driver: csi.cert-manager.io
+            readOnly: true
+            volumeAttributes:
+              csi.cert-manager.io/issuer-name: nats
+              csi.cert-manager.io/issuer-kind: ClusterIssuer
+              csi.cert-manager.io/issuer-group: cert-manager.io
+              csi.cert-manager.io/common-name: feedback-sync.nats.client
+              csi.cert-manager.io/subject-organizations: datum
+              csi.cert-manager.io/duration: 720h
+              csi.cert-manager.io/renew-before: 528h
+              csi.cert-manager.io/key-encoding: PKCS1
+              csi.cert-manager.io/key-size: "4096"
+              csi.cert-manager.io/key-usages: digital signature,key encipherment,client auth
+              csi.cert-manager.io/fs-group: "65532"
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value:
+          name: nats-ca
+          configMap:
+            name: nats-trust-bundle

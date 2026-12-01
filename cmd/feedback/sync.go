@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/spf13/cobra"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -16,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
+	"go.miloapis.com/feedback/internal/ghwebhook"
 	"go.miloapis.com/feedback/internal/github"
 	"go.miloapis.com/feedback/internal/githubsync"
 	"go.miloapis.com/feedback/internal/version"
@@ -33,6 +35,9 @@ type syncOptions struct {
 	interval                time.Duration
 	retry                   time.Duration
 	minRateLimit            int
+	nats                    natsFlags
+	consumer                string
+	workers                 int
 }
 
 func newSyncCommand() *cobra.Command {
@@ -48,7 +53,12 @@ and reports the result on the source's status.
 It authenticates as the GitHub App. The app ID comes from --github-app-id or
 GITHUB_APP_ID, and the private key from --github-app-private-key-file or, if
 that is empty, the PEM in GITHUB_APP_PRIVATE_KEY. Each FeedbackSource names
-its installation.`,
+its installation.
+
+With --nats-url, it also consumes the events feedback-webhook queues: each
+names an issue, which it re-reads and syncs the way sweeps do, or a
+repository change, which starts a sweep of the source. Without it, only
+sweeps run.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zapOpts)))
 			return runSync(o)
@@ -66,6 +76,9 @@ its installation.`,
 	f.DurationVar(&o.interval, "sweep-interval", githubsync.DefaultInterval, "Time between sweeps of a FeedbackSource.")
 	f.DurationVar(&o.retry, "sweep-retry", githubsync.DefaultRetry, "Time before a failed sweep is tried again.")
 	f.IntVar(&o.minRateLimit, "min-rate-limit", githubsync.DefaultMinRateLimit, "GitHub API points a sweep keeps in hand; with fewer left, it waits for the limit to reset.")
+	o.nats.bind(f, "NATS server URL, such as tls://nats.nats-system.svc.cluster.local:4222, to consume webhook events from. Empty runs sweeps only.")
+	f.StringVar(&o.consumer, "nats-consumer", githubsync.DefaultConsumer, "Durable JetStream consumer of webhook events. It must exist.")
+	f.IntVar(&o.workers, "webhook-workers", githubsync.DefaultWorkers, "Webhook events handled at once. Events for one item are handled in order.")
 	goFlags := flag.NewFlagSet("zap", flag.ExitOnError)
 	zapOpts.BindFlags(goFlags)
 	f.AddGoFlagSet(goFlags)
@@ -164,6 +177,28 @@ func runSync(o syncOptions) error {
 	}
 	if err := r.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setting up the sweep: %w", err)
+	}
+	if o.nats.url != "" {
+		nc, err := ghwebhook.Connect(o.nats.options("feedback-sync"))
+		if err != nil {
+			return err
+		}
+		defer nc.Close()
+		js, err := jetstream.New(nc)
+		if err != nil {
+			return err
+		}
+		if err := mgr.Add(&githubsync.Consumer{
+			JS:      js,
+			Stream:  o.nats.stream,
+			Name:    o.consumer,
+			Workers: o.workers,
+			Handler: &githubsync.WebhookHandler{Client: mgr.GetClient(), Syncer: syncer, Sweep: r.RequestSweep},
+		}); err != nil {
+			return err
+		}
+	} else {
+		log.Info("No --nats-url; syncing with sweeps only")
 	}
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		return err

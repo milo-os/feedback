@@ -95,6 +95,17 @@ type fakeGitHub struct {
 	// unreturned are issue IDs ProjectItems leaves out, as when the project
 	// owner's installation can't find them.
 	unreturned map[string]bool
+	// installations are each org's installation, for IssueByNodeID.
+	installations map[string]int64
+	// nodeReads are the installations IssueByNodeID was called with.
+	nodeReads []int64
+	// lagging are what SearchIssues returns for these keys instead of the
+	// issue, as when GitHub's search index hasn't caught up.
+	lagging map[string]github.Issue
+	// afterSearch, if set, is called after each search returns.
+	afterSearch func()
+	// issueReads counts Issue calls.
+	issueReads int
 }
 
 func newFakeGitHub() *fakeGitHub {
@@ -115,6 +126,7 @@ func (f *fakeGitHub) put(is *github.Issue) {
 func (f *fakeGitHub) Issue(_ context.Context, installationID int64, owner, repo string, number int32, _ string) (*github.Issue, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.issueReads++
 	if installationID == 0 {
 		return nil, fmt.Errorf("no installation")
 	}
@@ -153,7 +165,15 @@ func (f *fakeGitHub) ProjectItems(_ context.Context, org string, ids []string, _
 
 // SearchIssues returns every public issue in the org the query names,
 // without parsing the rest: Match does the filtering.
-func (f *fakeGitHub) SearchIssues(_ context.Context, _ int64, query, _ string, _ time.Time) ([]github.Issue, error) {
+func (f *fakeGitHub) SearchIssues(ctx context.Context, id int64, query, field string, now time.Time) ([]github.Issue, error) {
+	out, err := f.search(query)
+	if f.afterSearch != nil {
+		f.afterSearch()
+	}
+	return out, err
+}
+
+func (f *fakeGitHub) search(query string) ([]github.Issue, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.searches++
@@ -163,6 +183,9 @@ func (f *fakeGitHub) SearchIssues(_ context.Context, _ int64, query, _ string, _
 	org, _, _ := strings.Cut(strings.TrimPrefix(query, "org:"), " ")
 	var out []github.Issue
 	for k, is := range f.issues {
+		if lag, ok := f.lagging[k]; ok {
+			is = &lag
+		}
 		if strings.EqualFold(is.Org, org) && is.Visibility == "public" && !f.unindexed[k] {
 			cp := *is
 			cp.Labels = slices.Clone(is.Labels)
@@ -184,6 +207,21 @@ func (f *fakeGitHub) RateLimit(id int64) *github.RateLimit {
 		return f.projectRate
 	}
 	return f.rate
+}
+
+// IssueByNodeID finds an issue the installation can see by its ID. The
+// fake's installations see their own org's issues; projectInstallation
+// sees every org's.
+func (f *fakeGitHub) IssueByNodeID(_ context.Context, installationID int64, id string) (*github.IssueRef, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nodeReads = append(f.nodeReads, installationID)
+	for _, is := range f.issues {
+		if is.ID == id && (installationID == projectInstallation || f.installations[strings.ToLower(is.Org)] == installationID) {
+			return &github.IssueRef{Org: is.Org, Repo: is.Repo, Number: is.Number}, nil
+		}
+	}
+	return nil, github.ErrNotFound
 }
 
 func (f *fakeGitHub) InstallationID(_ context.Context, org string) (int64, error) {
@@ -654,7 +692,11 @@ func TestSyncBatchWithAFailure(t *testing.T) {
 			return c.Apply(ctx, obj, opts...)
 		},
 	})
-	s := newSyncer(c, newFakeGitHub())
+	gh := newFakeGitHub()
+	for _, is := range []*github.Issue{a, b, d} {
+		gh.put(is)
+	}
+	s := newSyncer(c, gh)
 	results, err := s.Sync(context.Background(), testSource(), []*github.Issue{a, b, d})
 	if err == nil || !strings.Contains(err.Error(), broken) || !slices.Equal(results, []Result{Created, "", Created}) {
 		t.Errorf("Sync() = %v, %v; want the others created and an error for %s", results, err, broken)
@@ -669,9 +711,11 @@ func TestSyncBatchWithAFailure(t *testing.T) {
 // webhook's read.
 func TestSyncSkipsOlderReads(t *testing.T) {
 	c := milo(t)
-	s := newSyncer(c, newFakeGitHub())
+	gh := newFakeGitHub()
+	s := newSyncer(c, gh)
 	src := testSource()
 	is := testIssue(t, 1)
+	gh.put(is)
 	name := v1.PostName(is.Org, is.Repo, is.Number)
 	run := func(is *github.Issue, want Result) {
 		t.Helper()
@@ -702,9 +746,11 @@ func TestSyncSkipsOlderReads(t *testing.T) {
 // exists, applying it reports Updated, not Created.
 func TestSyncCreateWhenThePostExists(t *testing.T) {
 	c := milo(t)
-	s := newSyncer(c, newFakeGitHub())
+	gh := newFakeGitHub()
+	s := newSyncer(c, gh)
 	src := testSource()
 	is := testIssue(t, 1)
+	gh.put(is)
 	res, err := s.Sync(context.Background(), src, []*github.Issue{is})
 	if err != nil || res[0] != Created {
 		t.Fatalf("Sync() = %v, %v", res, err)
@@ -712,12 +758,260 @@ func TestSyncCreateWhenThePostExists(t *testing.T) {
 	s.Reader = notFoundReader{}
 	changed := *is
 	changed.Title = "Renamed"
+	gh.put(&changed)
 	if res, err = s.Sync(context.Background(), src, []*github.Issue{&changed}); err != nil || res[0] != Updated {
 		t.Errorf("Sync() with a stale read = %v, %v; want updated", res, err)
 	}
 	if p := getPost(t, c, v1.PostName(is.Org, is.Repo, is.Number)); p.Status.Title != "Renamed" {
 		t.Errorf("title = %q", p.Status.Title)
 	}
+}
+
+// staleReader is a cache that still has post after it was deleted.
+type staleReader struct {
+	client.Reader
+	post *v1.Post
+}
+
+func (r staleReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if p, ok := obj.(*v1.Post); ok && key.Name == r.post.Name {
+		r.post.DeepCopyInto(p)
+		return nil
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+// TestSyncStaleCacheKeepsRemovals: a new Syncer, with nothing remembered,
+// whose cache still has a post that was deleted, as on a standby that takes
+// over, gets search results showing the issue public after its repository
+// went private. No update brings the post back, whether or not the labels
+// differ. Only a direct read that finds the issue public again does.
+func TestSyncStaleCacheKeepsRemovals(t *testing.T) {
+	for i, tt := range []struct {
+		name   string
+		change func(is *github.Issue)
+	}{
+		{"same labels", func(is *github.Issue) { is.Title = "Renamed" }},
+		{"labels differ", func(is *github.Issue) { is.Title, is.State = "Renamed", "closed" }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := milo(t)
+			gh := newFakeGitHub()
+			src := testSource()
+			is := testIssue(t, int32(i+1))
+			gh.put(is)
+			name := v1.PostName(is.Org, is.Repo, is.Number)
+			syncIssue(t, newSyncer(c, gh), src, is, Created)
+			cached := getPost(t, c, name)
+
+			public := *is
+			private := *is
+			private.Visibility = "private"
+			gh.put(&private)
+			syncIssue(t, newSyncer(c, gh), src, is, Deleted)
+			wantGone(t, c, name)
+
+			// Search returns the issue as it was just before it went private.
+			tt.change(&public)
+			public.UpdatedAt = is.UpdatedAt.Add(time.Minute)
+			if tt.name == "labels differ" && sameLabels(syncLabels(cached.Labels), Desired(&src.Spec, &public).Labels) {
+				t.Fatal("the labels don't differ")
+			}
+			s := newSyncer(c, gh)
+			s.Reader = staleReader{Reader: c, post: cached}
+			res, err := s.Sync(context.Background(), src, []*github.Issue{&public})
+			if err != nil || res[0] != Skipped {
+				t.Fatalf("Sync() = %v, %v; want skipped", res, err)
+			}
+			wantGone(t, c, name)
+
+			// A transfer's old post isn't brought back either.
+			if res, err := s.markMoved(context.Background(), name, "elsewhere"); err != nil || res != Skipped {
+				t.Fatalf("markMoved() = %v, %v; want skipped", res, err)
+			}
+			wantGone(t, c, name)
+
+			// A direct read that finds the issue public again decides.
+			gh.put(&public)
+			syncIssue(t, s, src, &public, Created)
+		})
+	}
+}
+
+// replacePost deletes post name and, with recreate, creates it again under
+// the same name, as another feedback-sync could.
+func replacePost(t *testing.T, c client.Client, name string, recreate func()) {
+	t.Helper()
+	post := getPost(t, c, name)
+	if err := c.Delete(context.Background(), post); err != nil {
+		t.Fatal(err)
+	}
+	wantGone(t, c, name)
+	recreate()
+	if getPost(t, c, name).UID == post.UID {
+		t.Fatal("the post wasn't replaced")
+	}
+}
+
+// interceptStatus calls before ahead of the first status apply through the
+// returned client.
+func interceptStatus(t *testing.T, before func()) client.Client {
+	t.Helper()
+	milo(t)
+	wc, err := client.NewWithWatch(envCfg.Config, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	return interceptor.NewClient(wc, interceptor.Funcs{
+		SubResourceApply: func(ctx context.Context, c client.Client, sub string, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+			once.Do(before)
+			return c.SubResource(sub).Apply(ctx, obj, opts...)
+		},
+	})
+}
+
+// TestSyncStatusPinned: a status apply ignores metadata.uid,
+// so it would write to whatever post has the name. A post deleted and
+// created again since feedback-sync read it keeps its own status.
+func TestSyncStatusPinned(t *testing.T) {
+	ctx := context.Background()
+
+	// The cache still has the old post, and the labels are unchanged, so
+	// only the status is applied.
+	t.Run("stale-labels-same", func(t *testing.T) {
+		c := milo(t)
+		gh := newFakeGitHub()
+		src := testSource()
+		is := testIssue(t, 1)
+		gh.put(is)
+		name := v1.PostName(is.Org, is.Repo, is.Number)
+		syncIssue(t, newSyncer(c, gh), src, is, Created)
+		cached := getPost(t, c, name)
+
+		newer := *is
+		newer.Title, newer.UpdatedAt = "Newer", is.UpdatedAt.Add(2*time.Minute)
+		replacePost(t, c, name, func() {
+			gh.put(&newer)
+			syncIssue(t, newSyncer(c, gh), src, &newer, Created)
+		})
+		recreated := getPost(t, c, name)
+
+		// Search returns a read from between the two.
+		stale := *is
+		stale.Title, stale.UpdatedAt = "Stale", is.UpdatedAt.Add(time.Minute)
+		s := newSyncer(c, gh)
+		s.Reader = staleReader{Reader: c, post: cached}
+		if _, err := s.Sync(ctx, src, []*github.Issue{&stale}); err != nil {
+			t.Fatalf("Sync(): %v", err)
+		}
+		got := getPost(t, c, name)
+		if got.UID != recreated.UID || got.Status.Title != "Newer" {
+			t.Errorf("post %s has title %q, want the recreated post's %q", got.UID, got.Status.Title, "Newer")
+		}
+	})
+
+	// The post the cache has changed since, as when the operator counted a
+	// vote: it is still the same post, so the status is written.
+	t.Run("changed-since-read", func(t *testing.T) {
+		c := milo(t)
+		gh := newFakeGitHub()
+		src := testSource()
+		is := testIssue(t, 1)
+		gh.put(is)
+		name := v1.PostName(is.Org, is.Repo, is.Number)
+		syncIssue(t, newSyncer(c, gh), src, is, Created)
+		cached := getPost(t, c, name)
+		patch := client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"annotations":{"example.com/touched":"yes"}}}`))
+		if err := c.Patch(ctx, getPost(t, c, name), patch); err != nil {
+			t.Fatal(err)
+		}
+
+		newer := *is
+		newer.Title, newer.UpdatedAt = "Newer", is.UpdatedAt.Add(time.Minute)
+		s := newSyncer(c, gh)
+		s.Reader = staleReader{Reader: c, post: cached}
+		if res, err := s.Sync(ctx, src, []*github.Issue{&newer}); err != nil || res[0] != Updated {
+			t.Fatalf("Sync() = %v, %v; want updated", res, err)
+		}
+		if got := getPost(t, c, name); got.UID != cached.UID || got.Status.Title != "Newer" {
+			t.Errorf("post %s has title %q, want %q", got.UID, got.Status.Title, "Newer")
+		}
+	})
+
+	// Marking a closed issue moved changes only the status when it was
+	// closed as not planned, and its state label too when it shipped. With
+	// the labels, the API server finds the uid doesn't match the new post.
+	for _, reason := range []string{"not_planned", "completed"} {
+		t.Run("stale-moved-"+strings.ReplaceAll(reason, "_", "-"), func(t *testing.T) {
+			c := milo(t)
+			gh := newFakeGitHub()
+			src := testSource()
+			is := testIssue(t, 1)
+			is.State, is.StateReason = "closed", reason
+			gh.put(is)
+			name := v1.PostName(is.Org, is.Repo, is.Number)
+			syncIssue(t, newSyncer(c, gh), src, is, Created)
+			cached := getPost(t, c, name)
+			replacePost(t, c, name, func() { syncIssue(t, newSyncer(c, gh), src, is, Created) })
+
+			s := newSyncer(c, gh)
+			s.Reader = staleReader{Reader: c, post: cached}
+			if res, err := s.markMoved(ctx, name, "elsewhere"); err != nil || res != Skipped {
+				t.Fatalf("markMoved() = %v, %v; want skipped", res, err)
+			}
+			if got := getPost(t, c, name); got.Status.MergedInto != "" {
+				t.Errorf("the recreated post was marked merged into %q", got.Status.MergedInto)
+			}
+		})
+	}
+
+	// The post is replaced after its labels were applied and before its
+	// status is.
+	t.Run("replaced-mid-update", func(t *testing.T) {
+		c := milo(t)
+		gh := newFakeGitHub()
+		src := testSource()
+		is := testIssue(t, 1)
+		gh.put(is)
+		name := v1.PostName(is.Org, is.Repo, is.Number)
+		syncIssue(t, newSyncer(c, gh), src, is, Created)
+
+		s := newSyncer(interceptStatus(t, func() {
+			replacePost(t, c, name, func() { syncIssue(t, newSyncer(c, gh), src, is, Created) })
+		}), gh)
+		if res, err := s.markMoved(ctx, name, "elsewhere"); err != nil || res != Skipped {
+			t.Fatalf("markMoved() = %v, %v; want skipped", res, err)
+		}
+		if got := getPost(t, c, name); got.Status.MergedInto != "" || got.Status.State == v1.PostStateClosed {
+			t.Errorf("the recreated post is %s, merged into %q; want it as synced", got.Status.State, got.Status.MergedInto)
+		}
+	})
+
+	// The post a create applied labels to is replaced before its status is
+	// applied.
+	t.Run("replaced-on-create", func(t *testing.T) {
+		c := milo(t)
+		gh := newFakeGitHub()
+		src := testSource()
+		is := testIssue(t, 1)
+		gh.put(is)
+		name := v1.PostName(is.Org, is.Repo, is.Number)
+
+		s := newSyncer(interceptStatus(t, func() {
+			replacePost(t, c, name, func() {
+				if err := c.Create(ctx, &v1.Post{ObjectMeta: metav1.ObjectMeta{Name: name}}); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}), gh)
+		if res, err := s.SyncIssue(ctx, src, is.Repo, is.Number); !errors.Is(err, errGone) {
+			t.Fatalf("SyncIssue() = %v, %v; want the post gone", res, err)
+		}
+		if got := getPost(t, c, name); got.Status.GitHub != nil {
+			t.Errorf("the recreated post has the status of %s", got.Status.GitHub.URL)
+		}
+	})
 }
 
 // notFoundReader is a cache that hasn't seen anything yet.

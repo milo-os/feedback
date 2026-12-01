@@ -7,7 +7,8 @@ posts synced from GitHub, votes, submissions, security reports, releases and
 changelog entries. They are CRDs installed in Milo, like billing's, so the
 website, cloud portal, `datumctl`, Patch and the staff portal all use Milo's
 API. The `feedback` operator reconciles them and serves their admission
-webhooks, and `feedback sync` turns public GitHub issues into posts.
+webhooks, `feedback sync` turns public GitHub issues into posts, and
+`feedback webhook` queues the GitHub App's webhooks for it.
 
 - Product: [Platform Feedback](https://github.com/datum-cloud/enhancements/blob/main/enhancements/platform/feedback/README.md)
 - Design: [Platform Feedback: Architecture](https://github.com/datum-cloud/enhancements/pull/925)
@@ -19,8 +20,8 @@ webhooks, and `feedback sync` turns public GitHub issues into posts.
 The CRDs are defined. The operator sets owners and reviewers in admission,
 reconciles votes, follows, submission reviews and security reports, and
 stores attachments. Activity and search are configured. `feedback-sync`
-syncs posts from GitHub issues on a periodic sweep. Webhooks, releases and
-changelog entries, write-back, delivery tracking, triage, notifications and
+syncs posts from GitHub issues on a periodic sweep and from webhooks that
+`feedback-webhook` queues. Releases and changelog entries, write-back, delivery tracking, triage, notifications and
 digests are tracked as sub-issues of the epics.
 
 | Resource | Who writes it | Who reads it |
@@ -86,7 +87,7 @@ one per org: a sweep treats every post of its org as its own.
   With fewer than `--min-rate-limit` GitHub API points left, it waits for the
   limit to reset.
 - **Per item.** `githubsync.Syncer.SyncIssue` re-reads one issue and makes
-  its post match. Sweeps use it, and the webhook consumer will too.
+  its post match. Sweeps and webhooks both use it.
 - **Filter.** An issue is included when it has any of the source's issue
   types or labels, none of its excluded labels, and is in a public
   repository its globs select.
@@ -104,13 +105,68 @@ one per org: a sweep treats every post of its org as its own.
   old post is closed and marked merged into the post for its new location,
   so the operator moves its votes and follows there.
 - **Status.** Each source's `Ready` condition, `lastReconcile` and
-  `rateLimit` are applied as `feedback-sync`. `lastWebhookAt` will be
-  written by the webhook consumer under a field manager of its own.
+  `rateLimit` are applied as `feedback-sync`. `lastWebhookAt` is applied
+  as `feedback-sync-webhook`, at most once a minute, when a webhook for the
+  source is handled.
+
+### Webhooks
+
+`feedback webhook` (the `feedback-webhook` Deployment) answers the app's
+deliveries on `POST /webhook`, and does no more than it must:
+
+- **Verify.** `X-Hub-Signature-256` must be the HMAC-SHA256 of the payload
+  with the webhook secret, or the delivery gets 401; a delivery without a
+  well-formed one is refused before its payload is read, and payloads are
+  limited to 2 MiB. Nothing in a delivery is read before that.
+  `X-GitHub-Delivery` must be a UUID, or the delivery gets 400.
+- **Drop.** Deliveries from installations no `FeedbackSource` names (the app
+  is public), events in repositories that aren't public, and events
+  feedback-sync has no use for are answered 200 and dropped. A repository
+  made private is the exception: its `repository` event is queued so its
+  posts go now, not at the next sweep.
+- **Queue.** Each delivery becomes a small JSON event naming its item, with
+  no titles, bodies or logins, published to the `FEEDBACK_GITHUB` stream on
+  `feedback.github.<kind>.<org>.<repo>.<number>` (`issue`, `discussion`),
+  `feedback.github.repository.<org>.<repo>` (`label`, `milestone`,
+  `repository`) or `feedback.github.project-item.<org>.<node ID>`. Names are
+  lowercased and escaped, so one item's events share a subject and stay in
+  order. `X-GitHub-Delivery` is the message ID, so a redelivery within the
+  stream's one-hour duplicate window is dropped. It answers 202 once
+  JetStream has stored the event, or 503 when it can't, and GitHub's log
+  shows the failure; the next sweep catches up.
+- **Consume.** With `--nats-url`, `feedback sync` takes events from the
+  `feedback-sync` durable consumer on its elected leader. Events are spread
+  over `--webhook-workers` by subject, so one item's events are handled in
+  order. An issue event re-reads the issue through `SyncIssue`. A project
+  item event names only the issue's node ID; the issue is found through
+  each source's installation in turn, starting with the sender's, since the
+  datum-cloud project holds milo-os issues too. A repository made private
+  or public, renamed, transferred, archived or deleted, or a label renamed
+  or deleted, starts a sweep of the source. Milestones and discussions wait
+  for releases and changelog sync. A failed event is redelivered after
+  15 seconds, doubling to 5 minutes, or after a rate limit resets, until
+  the consumer's `maxDeliver`; the next sweep syncs whatever is left.
+- **Metrics.** `feedback webhook` serves
+  `feedback_webhook_deliveries_total{event,result}` (`queued`, `duplicate`,
+  `ping`, `unsupported`, `unknown_installation`, `private_repository`,
+  `rejected_signature`, `invalid`, `failed`),
+  `feedback_webhook_request_duration_seconds` and
+  `feedback_webhook_publish_duration_seconds{outcome}` on
+  `--metrics-bind-address` (default `:9090`). `feedback sync` adds
+  `feedback_sync_webhook_events_total{event,result}` (`synced`, `sweep`,
+  `ignored`, `retry`, `dropped`, `invalid`) and
+  `feedback_sync_webhook_lag_seconds`, from receipt to handled.
+
+`config/components/github-webhooks` adds `feedback-webhook` and points
+`feedback-sync` at NATS; `config/nats-streams` is the stream and consumer for
+NACK. The app subscribes to `issues`, `label`, `issue_comment`, `sub_issues`,
+`projects_v2_item`, `milestone`, `discussion` and `repository`, with the
+`webhook-secret` from the `feedback-github-app` Secret.
 
 The environment provides the `feedback-github-app` Secret in
-`feedback-system`, with `app-id` and `private-key` (staging keeps them in
-Secret Manager as `feedback-github-app-id` and
-`feedback-github-app-private-key`). A milo-os issue on the datum-cloud
+`feedback-system`, with `app-id`, `private-key` and `webhook-secret`
+(staging keeps them in Secret Manager as `feedback-github-app-id`,
+`feedback-github-app-private-key` and `feedback-github-app-webhook-secret`). A milo-os issue on the datum-cloud
 Enhancements project has its Status read through the datum-cloud
 installation, since an installation can't see another org's projects.
 
@@ -202,27 +258,32 @@ Nothing in `config/milo` grants it at the platform root yet. `hack/search-scope.
 | `feedback.miloapis.com-security-team` | the Security Team only; the only role that reads every report and their triage |
 
 The service's components (`system:feedback-operator`, `system:feedback-sync`,
-`system:feedback-uploads`, all `@feedback.miloapis.com`) authenticate with
+`system:feedback-uploads`, `system:feedback-webhook`, all
+`@feedback.miloapis.com`) authenticate with
 client certificates and get Kubernetes RBAC in Milo (`config/milo/rbac`).
 
 ## Layout
 
 ```
-cmd/feedback/             operator, sync, uploads and version commands
+cmd/feedback/             operator, sync, uploads, webhook and version commands
 internal/attachments/     the attachments bucket
 internal/controller/      reconcilers
 internal/github/          GitHub App auth and GraphQL reads of issues
-internal/githubsync/      which issues become posts, how they map, and the sweep that writes them
+internal/ghwebhook/        the feedback-webhook HTTP service and the events it queues
+internal/githubsync/      which issues become posts, how they map, and the sweep and webhook consumer that write them
 internal/identity/        who a request comes from, from Milo's user info
 internal/index/           cache field indexes shared by reconcilers and webhooks
 internal/milo/            voter lookups in Milo
+internal/natstest/        an in-process JetStream for tests
 internal/ratelimit/       per-user token bucket
 internal/uploads/         the feedback-uploads HTTP service
 internal/webhook/         admission webhooks Milo calls
 pkg/apis/feedback/        feedback.miloapis.com/v1alpha1 types (CRDs)
 config/crd/               generated CRDs, installed in Milo
 config/base/              operator, sync and uploads Deployments, Services, leader election RBAC
-config/components/        milo-integration: Milo kubeconfig, client and webhook certificates
+config/components/        milo-integration: Milo kubeconfig, client and webhook certificates;
+                          github-webhooks: feedback-webhook and feedback-sync's NATS connection
+config/nats-streams/      the webhook event stream and feedback-sync's consumer, for NACK
 config/milo/              applied to Milo: IAM (iam/), RBAC for the service's
                           components (rbac/), webhook config (webhook/),
                           activity rules (activity/), search index policies
@@ -303,7 +364,7 @@ context.
 | `security` | MoveToSecurity leaves an unrelated report with the target name alone, then moves once it's gone |
 | `operator-readiness` | the operator isn't ready before its webhook server serves TLS |
 
-Not covered: `feedback-sync` and GitHub (the tests write posts with sync's
+Not covered: `feedback-sync`, `feedback-webhook` and GitHub (the tests write posts with sync's
 identity), Milo IAM, activity and search (their services don't run in
 test-infra), notifications and digests.
 
