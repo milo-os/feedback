@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -101,6 +102,9 @@ func send(t *testing.T, h http.Handler, d delivery) (*httptest.ResponseRecorder,
 	return w, rep
 }
 
+// uid is a delivery ID, a UUID as GitHub sends, for test delivery n.
+func uid(n int) string { return fmt.Sprintf("00000000-0000-4000-8000-%012d", n) }
+
 func newServer(t *testing.T, p Publisher, inst Installations) (*Server, *prometheus.Registry) {
 	reg := prometheus.NewRegistry()
 	return &Server{
@@ -135,7 +139,7 @@ func TestSignatures(t *testing.T) {
 		"extra bytes in hash": Sign(secret, []byte(body)) + "00",
 	} {
 		t.Run(name, func(t *testing.T) {
-			w, rep := send(t, h, delivery{event: "issues", id: "d-" + name, body: body, signature: sig})
+			w, rep := send(t, h, delivery{event: "issues", id: uid(1), body: body, signature: sig})
 			if w.Code != http.StatusUnauthorized || rep.Result != ResultRejected {
 				t.Errorf("got %d %+v, want 401 rejected", w.Code, rep)
 			}
@@ -149,18 +153,18 @@ func TestSignatures(t *testing.T) {
 	}
 	// Invalid signatures are rejected before the payload is looked at, so
 	// even a garbled one is a rejection, not a bad request.
-	if w, _ := send(t, h, delivery{event: "issues", id: "x", body: "garbage", signature: "sha256=00"}); w.Code != http.StatusUnauthorized {
+	if w, _ := send(t, h, delivery{event: "issues", id: uid(1), body: "garbage", signature: "sha256=00"}); w.Code != http.StatusUnauthorized {
 		t.Errorf("garbage with a bad signature: %d, want 401", w.Code)
 	}
 
-	w, rep := send(t, h, delivery{event: "issues", id: "good", body: body})
+	w, rep := send(t, h, delivery{event: "issues", id: uid(1), body: body})
 	if w.Code != http.StatusAccepted || rep.Result != ResultQueued {
 		t.Fatalf("signed delivery: %d %+v", w.Code, rep)
 	}
 
 	// No secret configured accepts nothing, not everything.
 	s.Secret = nil
-	if w, _ := send(t, s.Handler(), delivery{event: "issues", id: "nosecret", body: body, signature: Sign(nil, []byte(body))}); w.Code != http.StatusUnauthorized {
+	if w, _ := send(t, s.Handler(), delivery{event: "issues", id: uid(2), body: body, signature: Sign(nil, []byte(body))}); w.Code != http.StatusUnauthorized {
 		t.Errorf("empty secret: %d, want 401", w.Code)
 	}
 }
@@ -187,7 +191,7 @@ func TestDrops(t *testing.T) {
 	}
 	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tt.d.id = fmt.Sprintf("d-%d", i)
+			tt.d.id = uid(i)
 			w, rep := send(t, h, tt.d)
 			if w.Code != tt.code || rep.Result != tt.result {
 				t.Errorf("got %d %+v, want %d %s", w.Code, rep, tt.code, tt.result)
@@ -207,7 +211,7 @@ func TestDrops(t *testing.T) {
 	// Until FeedbackSources are read, deliveries fail rather than being
 	// dropped as unknown.
 	s.Installations = installations(nil)
-	w, rep := send(t, h, delivery{event: "issues", id: "early", body: issueBody(185055315, "datum-cloud", "x", 1, false)})
+	w, rep := send(t, h, delivery{event: "issues", id: uid(100), body: issueBody(185055315, "datum-cloud", "x", 1, false)})
 	if w.Code != http.StatusServiceUnavailable || rep.Result != ResultFailed {
 		t.Errorf("before the cache syncs: %d %+v", w.Code, rep)
 	}
@@ -216,16 +220,115 @@ func TestDrops(t *testing.T) {
 func TestTooLarge(t *testing.T) {
 	s, _ := newServer(t, &memPublisher{}, installations{185055315: true})
 	body := `{"pad": "` + strings.Repeat("x", MaxBody) + `"}`
-	w, rep := send(t, s.Handler(), delivery{event: "issues", id: "big", body: body})
+	w, rep := send(t, s.Handler(), delivery{event: "issues", id: uid(1), body: body})
 	if w.Code != http.StatusRequestEntityTooLarge || rep.Result != ResultInvalid {
 		t.Errorf("got %d %+v", w.Code, rep)
+	}
+
+	// The largest delivery the app gets: an edited comment carries three
+	// bodies of 65,536 characters, here all JSON-escaped control characters.
+	text := strings.Repeat(`\u0001`, 65536)
+	big := `{"action": "edited", "issue": {"number": 1, "body": "` + text + `"}, "comment": {"body": "` + text +
+		`"}, "changes": {"body": {"from": "` + text + `"}}, "repository": ` + repo("datum-cloud", "x", false) +
+		`, "installation": {"id": 185055315}}`
+	if w, rep := send(t, s.Handler(), delivery{event: "issue_comment", id: uid(2), body: big}); w.Code != http.StatusAccepted {
+		t.Errorf("a %d byte comment edit: got %d %+v, want 202", len(big), w.Code, rep)
+	}
+}
+
+// countingReader counts the bytes read from it.
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
+// TestUnsignedPayloadsArentRead sends deliveries without a well-formed
+// signature: they are refused before their payloads are read.
+func TestUnsignedPayloadsArentRead(t *testing.T) {
+	s, _ := newServer(t, &memPublisher{}, installations{185055315: true})
+	h := s.Handler()
+	for name, sig := range map[string]string{
+		"missing":   "",
+		"sha1":      "sha1=" + strings.Repeat("0", 40),
+		"short":     "sha256=" + strings.Repeat("0", 62),
+		"not hex":   "sha256=" + strings.Repeat("z", 64),
+		"long":      "sha256=" + strings.Repeat("0", 66),
+		"no prefix": strings.Repeat("0", 64),
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := &countingReader{r: strings.NewReader(strings.Repeat("x", 1<<20))}
+			r := httptest.NewRequest(http.MethodPost, "/webhook", body)
+			r.Header.Set("X-GitHub-Event", "issues")
+			r.Header.Set("X-GitHub-Delivery", uid(1))
+			if sig != "" {
+				r.Header.Set("X-Hub-Signature-256", sig)
+			}
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != http.StatusUnauthorized {
+				t.Errorf("got %d, want 401", w.Code)
+			}
+			if body.n != 0 {
+				t.Errorf("read %d bytes of the payload", body.n)
+			}
+		})
+	}
+
+	// A declared length over the limit isn't read either.
+	body := &countingReader{r: strings.NewReader("{}")}
+	r := httptest.NewRequest(http.MethodPost, "/webhook", body)
+	r.ContentLength = MaxBody + 1
+	r.Header.Set("X-GitHub-Event", "issues")
+	r.Header.Set("X-GitHub-Delivery", uid(1))
+	r.Header.Set("X-Hub-Signature-256", Sign(secret, []byte("{}")))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusRequestEntityTooLarge || body.n != 0 {
+		t.Errorf("declared too large: got %d after reading %d bytes", w.Code, body.n)
+	}
+}
+
+// TestDeliveryIDs requires X-GitHub-Delivery to be a UUID: the signature
+// doesn't cover it.
+func TestDeliveryIDs(t *testing.T) {
+	p := &memPublisher{}
+	s, _ := newServer(t, p, installations{185055315: true})
+	h := s.Handler()
+	body := issueBody(185055315, "datum-cloud", "enhancements", 1, false)
+	for _, id := range []string{
+		"d-1",
+		strings.Repeat("a", 5000),
+		uid(1) + "0",
+		"{" + uid(1)[1:] + "}",
+		"00000000000040008000000000000001",
+		"0000000g-0000-4000-8000-000000000001",
+		"00000000-0000-4000-8000_000000000001",
+	} {
+		if w, rep := send(t, h, delivery{event: "issues", id: id, body: body}); w.Code != http.StatusBadRequest || rep.Result != ResultInvalid {
+			t.Errorf("X-GitHub-Delivery %.40q: got %d %+v, want 400 invalid", id, w.Code, rep)
+		}
+	}
+	if len(p.msgs) != 0 {
+		t.Errorf("published %v", p.msgs)
+	}
+	for i, id := range []string{"72d3162e-cc78-11e3-81ab-4c9367dc0958", "72D3162E-CC78-11E3-81AB-4C9367DC0958"} {
+		b := issueBody(185055315, "datum-cloud", "enhancements", 10+i, false)
+		if w, rep := send(t, h, delivery{event: "issues", id: id, body: b}); w.Code != http.StatusAccepted {
+			t.Errorf("X-GitHub-Delivery %s: got %d %+v, want 202", id, w.Code, rep)
+		}
 	}
 }
 
 func TestPublishFailureIsAnError(t *testing.T) {
 	p := &memPublisher{err: errors.New("nats: no responders available for request")}
 	s, _ := newServer(t, p, installations{185055315: true})
-	w, rep := send(t, s.Handler(), delivery{event: "issues", id: "d", body: issueBody(185055315, "datum-cloud", "x", 1, false)})
+	w, rep := send(t, s.Handler(), delivery{event: "issues", id: uid(1), body: issueBody(185055315, "datum-cloud", "x", 1, false)})
 	if w.Code != http.StatusServiceUnavailable || rep.Result != ResultFailed {
 		t.Errorf("got %d %+v, want 503 failed", w.Code, rep)
 	}
@@ -239,7 +342,7 @@ func TestEventCarriesOnlyTheItem(t *testing.T) {
 	s, _ := newServer(t, p, installations{185055315: true})
 	body := `{"action": "edited", "issue": {"number": 912, "title": "Secret plans", "body": "Don't tell", "user": {"login": "someone"}},
 		"repository": ` + repo("datum-cloud", "enhancements", false) + `, "installation": {"id": 185055315}, "sender": {"login": "someone"}}`
-	if w, _ := send(t, s.Handler(), delivery{event: "issues", id: "d-912", body: body}); w.Code != http.StatusAccepted {
+	if w, _ := send(t, s.Handler(), delivery{event: "issues", id: uid(912), body: body}); w.Code != http.StatusAccepted {
 		t.Fatalf("got %d", w.Code)
 	}
 	if len(p.msgs) != 1 {
@@ -256,10 +359,10 @@ func TestEventCarriesOnlyTheItem(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := Event{
-		Delivery: "d-912", Name: "issues", Action: "edited", InstallationID: 185055315, Kind: KindIssue,
+		Delivery: uid(912), Name: "issues", Action: "edited", InstallationID: 185055315, Kind: KindIssue,
 		Org: "datum-cloud", Repo: "enhancements", Number: 912, ReceivedAt: time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC),
 	}
-	if ev != want || m.id != "d-912" || m.subject != "feedback.github.issue.datum-cloud.enhancements.912" {
+	if ev != want || m.id != uid(912) || m.subject != "feedback.github.issue.datum-cloud.enhancements.912" {
 		t.Errorf("published %+v on %s with id %s", ev, m.subject, m.id)
 	}
 }
@@ -276,9 +379,10 @@ func TestJetStream(t *testing.T) {
 	s, _ := newServer(t, JetStream{JS: js}, installations{185055315: true, 185055366: true})
 	h := s.Handler()
 
+	ids := map[string]string{"a": uid(1), "b": uid(2), "c": uid(3), "d": uid(4)}
 	sendOK := func(id, body string, want int) {
 		t.Helper()
-		if w, rep := send(t, h, delivery{event: "issues", id: id, body: body}); w.Code != want {
+		if w, rep := send(t, h, delivery{event: "issues", id: ids[id], body: body}); w.Code != want {
 			t.Fatalf("%s: got %d %+v, want %d", id, w.Code, rep, want)
 		}
 	}
@@ -287,7 +391,7 @@ func TestJetStream(t *testing.T) {
 	sendOK("b", issueBody(185055366, "milo-os", "milo", 1, false), http.StatusAccepted)
 	sendOK("c", strings.Replace(first, `"edited"`, `"labeled"`, 1), http.StatusAccepted)
 	// GitHub redelivers "a".
-	w, rep := send(t, h, delivery{event: "issues", id: "a", body: first})
+	w, rep := send(t, h, delivery{event: "issues", id: ids["a"], body: first})
 	if w.Code != http.StatusOK || rep.Result != ResultDuplicate {
 		t.Fatalf("redelivery: %d %+v, want 200 duplicate", w.Code, rep)
 	}
@@ -322,7 +426,7 @@ func TestJetStream(t *testing.T) {
 		}
 		actions = append(actions, ev.Delivery+":"+ev.Action)
 	}
-	if got := strings.Join(actions, ","); got != "a:edited,c:labeled,d:closed" {
+	if got, want := strings.Join(actions, ","), ids["a"]+":edited,"+ids["c"]+":labeled,"+ids["d"]+":closed"; got != want {
 		t.Errorf("events for the item = %s", got)
 	}
 	if got := delivered(t, s, "issues", ResultDuplicate); got != 1 {

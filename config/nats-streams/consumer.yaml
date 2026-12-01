@@ -8,8 +8,9 @@ spec:
   filterSubject: feedback.github.>
   deliverPolicy: all
   ackPolicy: explicit
-  # Above feedback-sync's --webhook-event-timeout (90s), so an event being
-  # handled isn't redelivered under it.
+  # Above feedback-sync's limit on handling one event (DefaultEventTimeout,
+  # 90s). It also sends progress for events it holds, so queued ones aren't
+  # redelivered while they wait.
   ackWait: 2m
   # A failed event is redelivered with a growing delay; after the last try
   # the next sweep syncs its item.

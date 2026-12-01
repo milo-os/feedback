@@ -15,8 +15,12 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// MaxBody is the largest delivery accepted. GitHub caps payloads at 25 MB.
-const MaxBody = 25 << 20
+// MaxBody is the largest delivery accepted. GitHub allows 25 MB, but the
+// events the app subscribes to are small: the largest carry at most three
+// issue, comment or discussion bodies (an edited comment has the issue's
+// body, the comment's and the comment's old one), each at most 65,536
+// characters, so under 1.2 MiB even if every character is JSON-escaped.
+const MaxBody = 2 << 20
 
 // PublishTimeout bounds publishing one event. GitHub gives up on a delivery
 // after 10 seconds.
@@ -133,6 +137,15 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request, name string) (Re
 	if r.Method != http.MethodPost {
 		return ResultInvalid, http.StatusMethodNotAllowed, "webhooks are POSTed", ""
 	}
+	// Rejecting a delivery that can't be signed before reading it keeps
+	// unsigned requests from making the server buffer their bodies.
+	sigHeader := r.Header.Get("X-Hub-Signature-256")
+	if !wellFormedSignature(sigHeader) {
+		return ResultRejected, http.StatusUnauthorized, "X-Hub-Signature-256 is missing or isn't a SHA-256 signature", ""
+	}
+	if r.ContentLength > MaxBody {
+		return ResultInvalid, http.StatusRequestEntityTooLarge, "payload too large", ""
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBody))
 	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		return ResultInvalid, http.StatusRequestEntityTooLarge, "payload too large", ""
@@ -141,12 +154,18 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request, name string) (Re
 		return ResultInvalid, http.StatusBadRequest, "reading the payload: " + err.Error(), ""
 	}
 	// Nothing about the delivery is trusted, or logged, before this.
-	if !ValidSignature(s.Secret, body, r.Header.Get("X-Hub-Signature-256")) {
+	if !ValidSignature(s.Secret, body, sigHeader) {
 		return ResultRejected, http.StatusUnauthorized, "X-Hub-Signature-256 doesn't match the payload", ""
 	}
 	delivery := r.Header.Get("X-GitHub-Delivery")
 	if name == "" || delivery == "" {
 		return ResultInvalid, http.StatusBadRequest, "X-GitHub-Event and X-GitHub-Delivery are required", ""
+	}
+	// The signature doesn't cover the headers, so a replayed payload can
+	// carry any delivery ID. GitHub's are UUIDs, which also keeps an event
+	// well under the stream's message size limit.
+	if !isUUID(delivery) {
+		return ResultInvalid, http.StatusBadRequest, "X-GitHub-Delivery isn't a UUID", ""
 	}
 	if name == "ping" {
 		return ResultPing, http.StatusOK, "pong", ""
@@ -208,6 +227,39 @@ func ValidSignature(secret, body []byte, header string) bool {
 	mac := hmac.New(sha256.New, secret)
 	mac.Write(body)
 	return hmac.Equal(sig, mac.Sum(nil))
+}
+
+// wellFormedSignature reports whether header looks like an
+// X-Hub-Signature-256: "sha256=" and 64 hex digits.
+func wellFormedSignature(header string) bool {
+	hexSig, ok := strings.CutPrefix(header, "sha256=")
+	if !ok || len(hexSig) != 2*sha256.Size {
+		return false
+	}
+	_, err := hex.DecodeString(hexSig)
+	return err == nil
+}
+
+// isUUID reports whether s is a UUID in its usual form, such as
+// "72d3162e-cc78-11e3-81ab-4c9367dc0958".
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !strings.ContainsRune("0123456789abcdefABCDEF", rune(c)) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // Sign returns the X-Hub-Signature-256 GitHub sends for body.

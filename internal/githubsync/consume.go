@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"slices"
 	"sync"
@@ -91,8 +92,9 @@ type Consumer struct {
 	Handler      EventHandler
 	// Workers defaults to DefaultWorkers.
 	Workers int
-	// EventTimeout bounds handling one event; keep it under the consumer's
-	// AckWait. Defaults to DefaultEventTimeout.
+	// EventTimeout bounds handling one event. Events are kept in progress
+	// while they wait and while they are handled, so it may exceed the
+	// consumer's AckWait. Defaults to DefaultEventTimeout.
 	EventTimeout time.Duration
 	// RetryDelay is the delay before the first redelivery of a failed
 	// event, doubling each time up to MaxRetryDelay.
@@ -129,7 +131,8 @@ func orDefault(d, def time.Duration) time.Duration {
 }
 
 // Start implements manager.Runnable. It waits for the durable consumer to
-// exist, then handles events until ctx ends.
+// exist, then handles events until ctx ends. If the consumer stops
+// delivering, as when it is deleted or recreated, it finds it again.
 func (c *Consumer) Start(ctx context.Context) error {
 	log := logf.FromContext(ctx).WithName("webhook-consumer")
 	stream, name := c.Stream, c.Name
@@ -139,25 +142,76 @@ func (c *Consumer) Start(ctx context.Context) error {
 	if name == "" {
 		name = DefaultConsumer
 	}
-	var cons jetstream.Consumer
-	for {
-		var err error
-		cons, err = c.JS.Consumer(ctx, stream, name)
-		if err == nil {
-			break
-		}
-		log.Error(err, "Can't find the webhook event consumer; sweeps still run", "stream", stream, "consumer", name)
+	retry := orDefault(c.BindRetry, 30*time.Second)
+	wait := func() bool {
 		select {
 		case <-ctx.Done():
-			return nil
-		case <-time.After(orDefault(c.BindRetry, 30*time.Second)):
+			return false
+		case <-time.After(retry):
+			return true
 		}
 	}
-	log.Info("Consuming webhook events", "stream", stream, "consumer", name, "workers", c.workers())
-	return c.Run(logf.IntoContext(ctx, log), cons)
+	for {
+		cons, err := c.JS.Consumer(ctx, stream, name)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			log.Error(err, "Can't find the webhook event consumer; sweeps still run", "stream", stream, "consumer", name)
+			if !wait() {
+				return nil
+			}
+			continue
+		}
+		log.Info("Consuming webhook events", "stream", stream, "consumer", name, "workers", c.workers())
+		err = c.Run(logf.IntoContext(ctx, log), cons)
+		if ctx.Err() != nil {
+			return nil
+		}
+		log.Error(err, "Stopped consuming webhook events; looking for the consumer again", "stream", stream, "consumer", name)
+		if !wait() {
+			return nil
+		}
+	}
 }
 
-// Run handles events from cons until ctx ends.
+// inflight holds the messages a Consumer has taken but not yet acknowledged,
+// so it can tell JetStream they are in progress while they wait for or are
+// with a worker, rather than having them redelivered under AckWait.
+type inflight struct {
+	mu   sync.Mutex
+	msgs map[jetstream.Msg]struct{}
+}
+
+func (f *inflight) add(m jetstream.Msg) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.msgs[m] = struct{}{}
+}
+
+// done stops progress for m. Call it before acknowledging m: progress
+// after a NakWithDelay would restart its AckWait and cut the delay short.
+func (f *inflight) done(m jetstream.Msg) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.msgs, m)
+}
+
+// progress tells JetStream every held message is in progress. It holds the
+// lock while it does, so no progress follows done.
+func (f *inflight) progress() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for m := range f.msgs {
+		_ = m.InProgress()
+	}
+}
+
+// errStopped is Run's error when the consumer stops delivering without one.
+var errStopped = errors.New("the consumer stopped delivering messages")
+
+// Run handles events from cons until ctx ends, or cons stops delivering
+// them, as when it is deleted; then it returns an error.
 func (c *Consumer) Run(ctx context.Context, cons jetstream.Consumer) error {
 	log := logf.FromContext(ctx)
 	n := c.workers()
@@ -171,18 +225,40 @@ func (c *Consumer) Run(ctx context.Context, cons jetstream.Consumer) error {
 		<-ctx.Done()
 		stop()
 	}()
-	maxDeliver := 0
+	maxDeliver, maxAckPending, ackWait := 0, 0, 30*time.Second
 	if info := cons.CachedInfo(); info != nil {
-		maxDeliver = info.Config.MaxDeliver
+		maxDeliver, maxAckPending = info.Config.MaxDeliver, info.Config.MaxAckPending
+		ackWait = orDefault(info.Config.AckWait, ackWait)
+	}
+	// JetStream holds back messages past MaxAckPending, so queues this
+	// long never fill and reading never waits on a slow worker: a message
+	// is read, and kept in progress, as soon as it arrives.
+	if maxAckPending <= 0 {
+		maxAckPending = 1000
 	}
 
-	work := make([]chan jetstream.Msg, n)
+	held := &inflight{msgs: map[jetstream.Msg]struct{}{}}
 	var wg sync.WaitGroup
+	beat := make(chan struct{})
+	wg.Go(func() {
+		t := time.NewTicker(max(ackWait/3, 100*time.Millisecond))
+		defer t.Stop()
+		for {
+			select {
+			case <-beat:
+				return
+			case <-t.C:
+				held.progress()
+			}
+		}
+	})
+	work := make([]chan jetstream.Msg, n)
 	for i := range work {
-		work[i] = make(chan jetstream.Msg, 2)
+		work[i] = make(chan jetstream.Msg, maxAckPending)
 		wg.Go(func() {
 			for msg := range work[i] {
-				c.process(ctx, msg, maxDeliver)
+				_ = msg.InProgress()
+				c.process(ctx, msg, maxDeliver, held.done)
 			}
 		})
 	}
@@ -190,17 +266,27 @@ func (c *Consumer) Run(ctx context.Context, cons jetstream.Consumer) error {
 		for _, w := range work {
 			close(w)
 		}
+		close(beat)
 		wg.Wait()
 	}()
+	var lastErr error
 	for {
 		msg, err := it.Next()
-		if errors.Is(err, jetstream.ErrMsgIteratorClosed) || ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return nil
+		}
+		if errors.Is(err, jetstream.ErrMsgIteratorClosed) {
+			if lastErr != nil {
+				return fmt.Errorf("%w: %w", errStopped, lastErr)
+			}
+			return fmt.Errorf("%w: %w", errStopped, err)
 		}
 		if err != nil {
 			log.Error(err, "Reading webhook events")
+			lastErr = err
 			continue
 		}
+		held.add(msg)
 		h := fnv.New32a()
 		_, _ = h.Write([]byte(msg.Subject()))
 		select {
@@ -212,13 +298,15 @@ func (c *Consumer) Run(ctx context.Context, cons jetstream.Consumer) error {
 }
 
 // process handles one message and acknowledges it, or hands it back for a
-// later delivery when handling it failed.
-func (c *Consumer) process(ctx context.Context, msg jetstream.Msg, maxDeliver int) {
+// later delivery when handling it failed. It calls release just before it
+// acknowledges, hands back or terminates the message.
+func (c *Consumer) process(ctx context.Context, msg jetstream.Msg, maxDeliver int, release func(jetstream.Msg)) {
 	log := logf.FromContext(ctx).WithValues("subject", msg.Subject())
 	var ev ghwebhook.Event
 	if err := json.Unmarshal(msg.Data(), &ev); err != nil {
 		log.Error(err, "Dropping a message that isn't a webhook event")
 		webhookEvents.WithLabelValues("other", resultInvalid).Inc()
+		release(msg)
 		_ = msg.Term()
 		return
 	}
@@ -226,6 +314,7 @@ func (c *Consumer) process(ctx context.Context, msg jetstream.Msg, maxDeliver in
 	evCtx, cancel := context.WithTimeout(logf.IntoContext(ctx, log), orDefault(c.EventTimeout, DefaultEventTimeout))
 	outcome, err := c.Handler.Handle(evCtx, &ev)
 	cancel()
+	release(msg)
 	if err == nil {
 		if err := msg.Ack(); err != nil {
 			log.Error(err, "Acknowledging a webhook event")

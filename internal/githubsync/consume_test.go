@@ -330,3 +330,103 @@ func TestConsumerSyncsPosts(t *testing.T) {
 		t.Error("lastWebhookAt not set")
 	}
 }
+
+// TestConsumerKeepsWaitingEventsInProgress queues events behind a slow
+// handler for longer than AckWait: they are kept in progress, so none is
+// redelivered and handled twice.
+func TestConsumerKeepsWaitingEventsInProgress(t *testing.T) {
+	_, js := natstest.JetStream(t)
+	ctx := context.Background()
+	if _, err := js.CreateStream(ctx, ghwebhook.StreamConfig(ghwebhook.DefaultStream, ghwebhook.DefaultSubjectPrefix)); err != nil {
+		t.Fatal(err)
+	}
+	cons, err := js.CreateConsumer(ctx, ghwebhook.DefaultStream, jetstream.ConsumerConfig{
+		Durable:       DefaultConsumer,
+		AckPolicy:     jetstream.AckExplicitPolicy,
+		AckWait:       time.Second,
+		MaxDeliver:    5,
+		MaxAckPending: 256,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var deliveries []string
+	for i := range 5 {
+		d := fmt.Sprintf("slow-%d", i)
+		deliveries = append(deliveries, d)
+		publish(t, js, itemEvent("enhancements", 1, d))
+	}
+	rec := newRecorder()
+	// Each event takes most of AckWait, and the last waits for the other
+	// four: about three AckWaits.
+	rec.delay = 700 * time.Millisecond
+	runConsumer(t, &Consumer{Handler: rec, Workers: 1}, cons)
+	eventually(t, "the events are handled", func() error {
+		if n := rec.count(); n != len(deliveries) {
+			return fmt.Errorf("%d handled", n)
+		}
+		return nil
+	})
+	time.Sleep(1500 * time.Millisecond)
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	for _, d := range deliveries {
+		if rec.calls[d] != 1 {
+			t.Errorf("%s handled %d times", d, rec.calls[d])
+		}
+	}
+	subj := itemEvent("enhancements", 1, "").Subject(ghwebhook.DefaultSubjectPrefix)
+	if !slices.Equal(rec.handled[subj], deliveries) {
+		t.Errorf("handled %v, want %v", rec.handled[subj], deliveries)
+	}
+	info, err := cons.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.NumRedelivered != 0 || info.NumAckPending != 0 {
+		t.Errorf("%d redelivered, %d awaiting ack; want none", info.NumRedelivered, info.NumAckPending)
+	}
+}
+
+// TestConsumerFindsARecreatedConsumer deletes and recreates the durable
+// consumer, as NACK may: Start finds it again rather than stopping.
+func TestConsumerFindsARecreatedConsumer(t *testing.T) {
+	js, _ := eventStream(t, 5)
+	ctx, cancel := context.WithCancel(context.Background())
+	rec := newRecorder()
+	done := make(chan error, 1)
+	go func() { done <- (&Consumer{JS: js, Handler: rec, BindRetry: 50 * time.Millisecond}).Start(ctx) }()
+	publish(t, js, itemEvent("enhancements", 1, "before"))
+	eventually(t, "the first event is handled", func() error {
+		if rec.count() != 1 {
+			return errors.New("not yet")
+		}
+		return nil
+	})
+
+	if err := js.DeleteConsumer(ctx, ghwebhook.DefaultStream, DefaultConsumer); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if _, err := js.CreateConsumer(ctx, ghwebhook.DefaultStream, jetstream.ConsumerConfig{
+		Durable: DefaultConsumer, AckPolicy: jetstream.AckExplicitPolicy,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	publish(t, js, itemEvent("enhancements", 2, "after"))
+	eventually(t, "the event after the consumer was recreated is handled", func() error {
+		if rec.count() != 2 {
+			return errors.New("not yet")
+		}
+		return nil
+	})
+	select {
+	case err := <-done:
+		t.Fatalf("Start returned before ctx ended: %v", err)
+	default:
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Errorf("Start: %v", err)
+	}
+}

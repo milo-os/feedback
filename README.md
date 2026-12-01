@@ -115,8 +115,10 @@ one per org: a sweep treats every post of its org as its own.
 deliveries on `POST /webhook`, and does no more than it must:
 
 - **Verify.** `X-Hub-Signature-256` must be the HMAC-SHA256 of the payload
-  with the webhook secret, or the delivery gets 401. Nothing in a delivery
-  is read before that.
+  with the webhook secret, or the delivery gets 401; a delivery without a
+  well-formed one is refused before its payload is read, and payloads are
+  limited to 2 MiB. Nothing in a delivery is read before that.
+  `X-GitHub-Delivery` must be a UUID, or the delivery gets 400.
 - **Drop.** Deliveries from installations no `FeedbackSource` names (the app
   is public), events in repositories that aren't public, and events
   feedback-sync has no use for are answered 200 and dropped. A repository

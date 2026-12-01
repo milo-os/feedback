@@ -45,7 +45,7 @@ spec:
         - --nats-tls-key=/etc/nats-client-tls/tls.key
         - --zap-encoder=json
         env:
-        # Deliveries are read whole (up to 25 MB each) to check their
+        # Deliveries are read whole (up to 2 MiB each) to check their
         # signature; a soft limit under the container's makes the GC work
         # harder before the kernel kills the process.
         - name: GOMEMLIMIT
