@@ -686,3 +686,93 @@ func eventually(t *testing.T, what string, check func() error) {
 		time.Sleep(100 * time.Millisecond)
 	}
 }
+
+// replaceSource deletes src and creates it again under the same name, and
+// returns the new one.
+func replaceSource(t *testing.T, c client.Client, src *v1.FeedbackSource) *v1.FeedbackSource {
+	t.Helper()
+	ctx := context.Background()
+	if err := c.Delete(ctx, src); err != nil {
+		t.Fatal(err)
+	}
+	again := &v1.FeedbackSource{ObjectMeta: metav1.ObjectMeta{Name: src.Name}, Spec: src.Spec}
+	if err := c.Create(ctx, again); err != nil {
+		t.Fatal(err)
+	}
+	if again.UID == src.UID {
+		t.Fatal("the source wasn't replaced")
+	}
+	return again
+}
+
+// TestSourceStatusPinned: a source deleted and created again
+// under the same name never gets the status of a sweep of the old one.
+func TestSourceStatusPinned(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("sweep", func(t *testing.T) {
+		c := milo(t)
+		gh := newFakeGitHub()
+		r := &SourceReconciler{Client: c, Syncer: newSyncer(c, gh)}
+		old := getSource(t, c, sweepSource(t, c).Name)
+		replaceSource(t, c, old)
+
+		completed := &v1.ReconcileStatus{CompletedAt: metav1.NewTime(time.Now().UTC().Truncate(time.Second)), PostsSynced: 3}
+		ready := metav1.Condition{Type: v1.FeedbackSourceConditionReady, Status: metav1.ConditionTrue, Reason: v1.FeedbackSourceReasonSynced, Message: "3 posts synced"}
+		if err := r.writeStatus(ctx, old, ready, completed); err != nil {
+			t.Fatalf("writeStatus(): %v", err)
+		}
+		if got := getSource(t, c, old.Name); got.Status.LastReconcile != nil || len(got.Status.Conditions) > 0 {
+			t.Errorf("the new source has the old one's status: %+v", got.Status)
+		}
+	})
+
+	// A sweep's status that couldn't be written isn't written to a source
+	// created under the same name since.
+	t.Run("unwritten", func(t *testing.T) {
+		c := milo(t)
+		wc, err := client.NewWithWatch(envCfg.Config, client.Options{Scheme: scheme})
+		if err != nil {
+			t.Fatal(err)
+		}
+		failNext := true
+		flaky := interceptor.NewClient(wc, interceptor.Funcs{
+			SubResourceApply: func(ctx context.Context, c client.Client, sub string, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+				if failNext {
+					failNext = false
+					return errors.New("the API server is unhappy")
+				}
+				return c.SubResource(sub).Apply(ctx, obj, opts...)
+			},
+		})
+		gh := newFakeGitHub()
+		src := sweepSource(t, c)
+		r := &SourceReconciler{Client: flaky, Syncer: newSyncer(c, gh), Interval: 7 * time.Minute, Retry: 45 * time.Second}
+		gh.put(sweepIssue(t, src, "enhancements", 1))
+		if _, got := reconcileSource(t, r, src); got.Status.LastReconcile != nil {
+			t.Fatal("the first status write didn't fail")
+		}
+
+		replaceSource(t, c, getSource(t, c, src.Name))
+		gh.put(sweepIssue(t, src, "enhancements", 2))
+		searches := gh.searches
+		_, got := reconcileSource(t, r, src)
+		if gh.searches == searches {
+			t.Error("the new source wasn't swept")
+		}
+		if lr := got.Status.LastReconcile; lr == nil || lr.PostsSynced != 2 {
+			t.Errorf("lastReconcile = %+v, want the new source's sweep", lr)
+		}
+	})
+
+	t.Run("webhook", func(t *testing.T) {
+		c := milo(t)
+		h, _ := newWebhookHandler(c, newFakeGitHub())
+		old := getSource(t, c, sweepSource(t, c).Name)
+		replaceSource(t, c, old)
+		h.markWebhook(ctx, old)
+		if got := getSource(t, c, old.Name); got.Status.LastWebhookAt != nil {
+			t.Errorf("the new source has the old one's lastWebhookAt %v", got.Status.LastWebhookAt)
+		}
+	})
+}

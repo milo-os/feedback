@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -76,6 +77,9 @@ type SourceReconciler struct {
 }
 
 type unwrittenStatus struct {
+	// uid and generation are the swept source's. A source created again
+	// under the same name is swept, not given this status.
+	uid        types.UID
 	generation int64
 	ready      metav1.Condition
 	completed  *v1.ReconcileStatus
@@ -123,7 +127,7 @@ func (r *SourceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, nil
 	}
 	now := r.Syncer.now()
-	if u, ok := r.takeUnwritten(src.Name); ok && u.generation == src.Generation && now.Before(u.next) {
+	if u, ok := r.takeUnwritten(src.Name); ok && u.uid == src.UID && u.generation == src.Generation && now.Before(u.next) {
 		return r.finish(ctx, &src, u)
 	}
 
@@ -169,6 +173,7 @@ func (r *SourceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		log.Error(sweepErr, "Some issues failed to sync", "postsSynced", synced)
 		failed.Message = truncate(sweepErr.Error(), maxMessage)
 		return r.finish(ctx, &src, unwrittenStatus{
+			uid:        src.UID,
 			generation: src.Generation,
 			ready:      failed,
 			completed:  &v1.ReconcileStatus{CompletedAt: metav1.NewTime(r.Syncer.now().UTC().Truncate(time.Second)), PostsSynced: int32(synced)},
@@ -184,6 +189,7 @@ func (r *SourceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 	log.Info("Swept source", "postsSynced", synced, "took", r.Syncer.now().Sub(start).Round(time.Millisecond))
 	return r.finish(ctx, &src, unwrittenStatus{
+		uid:        src.UID,
 		generation: src.Generation,
 		ready: metav1.Condition{
 			Type:    v1.FeedbackSourceConditionReady,
@@ -382,7 +388,9 @@ type sourceStatus struct {
 
 // writeStatus applies the Ready condition, the rate limit and, after a
 // successful sweep, lastReconcile. Every field is applied each time: an
-// apply drops what its manager applied before and left out.
+// apply drops what its manager applied before and left out. It writes only
+// to src: if src is gone, or another source has its name, nothing is
+// written (see applyStatusTo).
 func (r *SourceReconciler) writeStatus(ctx context.Context, src *v1.FeedbackSource, ready metav1.Condition, completed *v1.ReconcileStatus) error {
 	ready.ObservedGeneration = src.Generation
 	conds := slices.Clone(src.Status.Conditions)
@@ -412,7 +420,12 @@ func (r *SourceReconciler) writeStatus(ctx context.Context, src *v1.FeedbackSour
 		"metadata":   map[string]any{"name": src.Name},
 		"status":     status,
 	}}
-	if err := r.Client.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldManager), client.ForceOwnership); err != nil {
+	err = applyStatusTo(ctx, r.Client, u, src.UID, src.ResourceVersion, FieldManager)
+	if errors.Is(err, errGone) {
+		logf.FromContext(ctx).V(1).Info("Not writing the status of a source that is gone", "source", src.Name, "reason", err.Error())
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("writing the status of FeedbackSource %s: %w", src.Name, err)
 	}
 	return nil
