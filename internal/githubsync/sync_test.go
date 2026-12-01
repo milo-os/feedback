@@ -776,35 +776,61 @@ func (r staleReader) Get(ctx context.Context, key client.ObjectKey, obj client.O
 	return r.Reader.Get(ctx, key, obj, opts...)
 }
 
-// TestSyncStaleCacheKeepsRemovals: after this process removes a post, a
-// cache that still has it doesn't let search results apply to it, which
-// would create it again.
+// TestSyncStaleCacheKeepsRemovals: a new Syncer, with nothing remembered,
+// whose cache still has a post that was deleted, as on a standby that takes
+// over, gets search results showing the issue public after its repository
+// went private. No update brings the post back, whether or not the labels
+// differ. Only a direct read that finds the issue public again does.
 func TestSyncStaleCacheKeepsRemovals(t *testing.T) {
-	c := milo(t)
-	gh := newFakeGitHub()
-	s := newSyncer(c, gh)
-	src := testSource()
-	is := testIssue(t, 1)
-	gh.put(is)
-	name := v1.PostName(is.Org, is.Repo, is.Number)
-	syncIssue(t, s, src, is, Created)
-	cached := getPost(t, c, name)
+	for i, tt := range []struct {
+		name   string
+		change func(is *github.Issue)
+	}{
+		{"same labels", func(is *github.Issue) { is.Title = "Renamed" }},
+		{"labels differ", func(is *github.Issue) { is.Title, is.State = "Renamed", "closed" }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := milo(t)
+			gh := newFakeGitHub()
+			src := testSource()
+			is := testIssue(t, int32(i+1))
+			gh.put(is)
+			name := v1.PostName(is.Org, is.Repo, is.Number)
+			syncIssue(t, newSyncer(c, gh), src, is, Created)
+			cached := getPost(t, c, name)
 
-	public := *is
-	private := *is
-	private.Visibility = "private"
-	gh.put(&private)
-	syncIssue(t, s, src, is, Deleted)
-	wantGone(t, c, name)
+			public := *is
+			private := *is
+			private.Visibility = "private"
+			gh.put(&private)
+			syncIssue(t, newSyncer(c, gh), src, is, Deleted)
+			wantGone(t, c, name)
 
-	// Search returns the issue as it was just before it went private.
-	public.Title, public.State, public.UpdatedAt = "Renamed", "closed", is.UpdatedAt.Add(time.Minute)
-	s.Reader = staleReader{Reader: c, post: cached}
-	res, err := s.Sync(context.Background(), src, []*github.Issue{&public})
-	if err != nil || res[0] != Skipped {
-		t.Fatalf("Sync() = %v, %v; want skipped", res, err)
+			// Search returns the issue as it was just before it went private.
+			tt.change(&public)
+			public.UpdatedAt = is.UpdatedAt.Add(time.Minute)
+			if tt.name == "labels differ" && sameLabels(syncLabels(cached.Labels), Desired(&src.Spec, &public).Labels) {
+				t.Fatal("the labels don't differ")
+			}
+			s := newSyncer(c, gh)
+			s.Reader = staleReader{Reader: c, post: cached}
+			res, err := s.Sync(context.Background(), src, []*github.Issue{&public})
+			if err != nil || res[0] != Skipped {
+				t.Fatalf("Sync() = %v, %v; want skipped", res, err)
+			}
+			wantGone(t, c, name)
+
+			// A transfer's old post isn't brought back either.
+			if res, err := s.markMoved(context.Background(), name, "elsewhere"); err != nil || res != Skipped {
+				t.Fatalf("markMoved() = %v, %v; want skipped", res, err)
+			}
+			wantGone(t, c, name)
+
+			// A direct read that finds the issue public again decides.
+			gh.put(&public)
+			syncIssue(t, s, src, &public, Created)
+		})
 	}
-	wantGone(t, c, name)
 }
 
 // notFoundReader is a cache that hasn't seen anything yet.

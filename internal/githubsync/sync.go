@@ -15,6 +15,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -96,16 +97,7 @@ type Syncer struct {
 	// locks serialise syncing each post, by name, between sweeps and
 	// webhook events.
 	locks map[string]*postLock
-	// removed holds when a read last decided a post shouldn't exist, by
-	// name, for RemovedTTL.
-	removed map[string]time.Time
 }
-
-// RemovedTTL is how long a decision that a post shouldn't exist makes
-// syncs from searches re-read its issue before writing it, even when the
-// cache still has the post. Search results can be as old as a sweep, and
-// GitHub's search index lags behind changes.
-const RemovedTTL = time.Hour
 
 type postLock struct {
 	mu   sync.Mutex
@@ -134,40 +126,6 @@ func (s *Syncer) lock(name string) func() {
 			delete(s.locks, name)
 		}
 	}
-}
-
-// markRemoved records that a read decided post name shouldn't exist.
-func (s *Syncer) markRemoved(name string) {
-	now := s.now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.removed == nil {
-		s.removed = map[string]time.Time{}
-	}
-	for n, at := range s.removed {
-		if now.Sub(at) >= RemovedTTL {
-			delete(s.removed, n)
-		}
-	}
-	s.removed[name] = now
-}
-
-// recentlyRemoved reports whether a read decided post name shouldn't exist
-// within RemovedTTL.
-func (s *Syncer) recentlyRemoved(name string) bool {
-	now := s.now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	at, ok := s.removed[name]
-	return ok && now.Sub(at) < RemovedTTL
-}
-
-// clearRemoved forgets a decision that post name shouldn't exist, once a
-// direct read of its issue says it should.
-func (s *Syncer) clearRemoved(name string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.removed, name)
 }
 
 // Result says what syncing an issue did to its post.
@@ -224,8 +182,7 @@ func statusField(src *v1.FeedbackSource) string {
 // post (a private or excluded repository, or an org no source includes it
 // from), the old post is deleted instead.
 //
-// Syncing a post is serialised with every other sync of it, and a decision
-// that it shouldn't exist wins over issues read before it: see Sync.
+// Syncing a post is serialised with every other sync of it: see Sync.
 func (s *Syncer) SyncIssue(ctx context.Context, src *v1.FeedbackSource, repo string, number int32) (Result, error) {
 	defer s.lock(v1.PostName(src.Spec.GitHub.Org, repo, number))()
 	return s.syncIssue(ctx, src, repo, number)
@@ -316,17 +273,12 @@ func kept(res Result) bool {
 //
 // The issues may be older than what other syncs have since read, and
 // GitHub's search index lags behind changes: an issue whose repository was
-// just made private can still be returned as public. So a post is never
-// created from them. When the post doesn't exist, its issue is read again,
-// as SyncIssue does, and that read decides; nothing has to be remembered
-// for that, so it holds in a new process too. New posts are rare, so this
-// costs few reads.
-//
-// The reader is a cache, which can still have a post this process has
-// just deleted, and applying to it would create it again. So a post a read
-// decided shouldn't exist, within RemovedTTL, is re-read the same way even
-// when the cache has it. A new process's cache starts from a list of the
-// posts, so it can't have one deleted before then.
+// just made private can still be returned as public. So they never create
+// a post. When the post doesn't exist, its issue is read again, as
+// SyncIssue does, and that read decides. And no update creates one: an
+// update applies only to the post it read, by UID, so a post the cache
+// still has after it was deleted isn't brought back (see applyLabels).
+// Neither needs anything remembered, so both hold in a new process.
 //
 // Each post's sync holds its lock, so another sync can't land between
 // these checks and the write.
@@ -425,17 +377,7 @@ func (s *Syncer) syncOne(ctx context.Context, src *v1.FeedbackSource, is *github
 		// Another org's source owns this issue's post.
 		return Skipped, nil
 	}
-	if !fresh && s.recentlyRemoved(name) {
-		// A read since may have removed the post. Read the issue again
-		// rather than bring the post back from an older read.
-		logf.FromContext(ctx).V(1).Info("Reading again an issue whose post was removed", "post", name)
-		return s.syncIssue(ctx, src, is.Repo, is.Number)
-	}
-	res, err := s.write(ctx, src, is, name, fresh)
-	if fresh && kept(res) {
-		s.clearRemoved(name)
-	}
-	return res, err
+	return s.write(ctx, src, is, name, fresh)
 }
 
 // write makes post name match is. fresh is as for sync.
@@ -454,7 +396,6 @@ func (s *Syncer) write(ctx context.Context, src *v1.FeedbackSource, is *github.I
 	}
 	if ok, why := Match(&src.Spec.GitHub, is); !ok {
 		if !exists {
-			s.markRemoved(name)
 			return Skipped, nil
 		}
 		return s.remove(ctx, name, why)
@@ -473,18 +414,38 @@ func (s *Syncer) write(ctx context.Context, src *v1.FeedbackSource, is *github.I
 		return "", fmt.Errorf("post %s is being deleted; it is created again on the next sync", name)
 	}
 
-	res := Unchanged
-	if !sameLabels(syncLabels(post.Labels), want.Labels) {
-		if _, err := s.applyLabels(ctx, name, want.Labels); err != nil {
-			return "", err
+	res, err := s.update(ctx, &post, want.Labels, want.Status, Updated)
+	if errors.Is(err, errPostGone) {
+		// The cache still had a post that has since been deleted.
+		if !fresh {
+			// An older read can't bring it back: a current one decides.
+			logf.FromContext(ctx).V(1).Info("Reading the issue of a post that is gone before creating it", "post", name)
+			return s.syncIssue(ctx, src, is.Repo, is.Number)
 		}
-		res = Updated
+		return s.create(ctx, name, want)
 	}
-	if !equality.Semantic.DeepEqual(fromPost(&post.Status), want.Status) {
-		if err := s.applyStatus(ctx, name, want.Status); err != nil {
+	return res, err
+}
+
+// errPostGone is update's error when the post it read no longer exists.
+var errPostGone = errors.New("the post no longer exists")
+
+// update applies labels and status to post where they differ from them,
+// and reports changed if it applied either. It only ever writes to post
+// itself: if post is gone, the error is errPostGone and nothing is created.
+func (s *Syncer) update(ctx context.Context, post *v1.Post, labels map[string]string, st SyncedStatus, changed Result) (Result, error) {
+	res := Unchanged
+	if !sameLabels(syncLabels(post.Labels), labels) {
+		if _, err := s.applyLabels(ctx, post.Name, labels, post.UID); err != nil {
 			return "", err
 		}
-		res = Updated
+		res = changed
+	}
+	if !equality.Semantic.DeepEqual(fromPost(&post.Status), st) {
+		if err := s.applyStatus(ctx, post.Name, st); err != nil {
+			return "", err
+		}
+		res = changed
 	}
 	return res, nil
 }
@@ -502,7 +463,7 @@ func olderThanPost(is *github.Issue, post *v1.Post) bool {
 // may already exist when the read said it didn't (a stale cache, or another
 // writer); it is Updated then.
 func (s *Syncer) create(ctx context.Context, name string, want DesiredPost) (Result, error) {
-	got, err := s.applyLabels(ctx, name, want.Labels)
+	got, err := s.applyLabels(ctx, name, want.Labels, "")
 	if err != nil {
 		return "", err
 	}
@@ -537,27 +498,19 @@ func (s *Syncer) markMoved(ctx context.Context, name, target string) (Result, er
 	st.State = v1.PostStateClosed
 	st.MergedInto = target
 
-	res := Unchanged
-	if !sameLabels(syncLabels(post.Labels), labels) {
-		if _, err := s.applyLabels(ctx, name, labels); err != nil {
-			return "", err
-		}
-		res = Moved
+	res, err := s.update(ctx, &post, labels, st, Moved)
+	if errors.Is(err, errPostGone) {
+		return Skipped, nil
 	}
-	if !equality.Semantic.DeepEqual(fromPost(&post.Status), st) {
-		if err := s.applyStatus(ctx, name, st); err != nil {
-			return "", err
-		}
+	if res == Moved {
 		logf.FromContext(ctx).Info("Marked a transferred issue's post as merged", "post", name, "into", target)
-		res = Moved
 	}
-	return res, nil
+	return res, err
 }
 
 // remove deletes a post that no longer matches, if there is one. The
 // operator keeps its votes for 30 days in case it comes back.
 func (s *Syncer) remove(ctx context.Context, name, why string) (Result, error) {
-	s.markRemoved(name)
 	var post v1.Post
 	err := s.reader().Get(ctx, client.ObjectKey{Name: name}, &post)
 	if apierrors.IsNotFound(err) {
@@ -605,17 +558,31 @@ func sameLabels(a, b map[string]string) bool {
 
 // applyLabels applies the post's labels, creating the post if there is none,
 // and returns the post as the API server has it after the apply.
-func (s *Syncer) applyLabels(ctx context.Context, name string, labels map[string]string) (*unstructured.Unstructured, error) {
+// applyLabels applies the labels feedback-sync owns to post name. An apply
+// creates the post if it doesn't exist, so with uid it applies only to
+// that post: the API server refuses it, rather than create the post, when
+// the post is gone (errPostGone) or has been replaced.
+func (s *Syncer) applyLabels(ctx context.Context, name string, labels map[string]string, uid types.UID) (*unstructured.Unstructured, error) {
 	l := make(map[string]any, len(labels))
 	for k, v := range labels {
 		l[k] = v
 	}
+	meta := map[string]any{"name": name, "labels": l}
+	if uid != "" {
+		meta["uid"] = string(uid)
+	}
 	u := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": v1.SchemeGroupVersion.String(),
 		"kind":       "Post",
-		"metadata":   map[string]any{"name": name, "labels": l},
+		"metadata":   meta,
 	}}
-	if err := s.Client.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldManager), client.ForceOwnership); err != nil {
+	err := s.Client.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldManager), client.ForceOwnership)
+	if uid != "" && (apierrors.IsConflict(err) || apierrors.IsNotFound(err)) {
+		// With ForceOwnership and no resourceVersion, a conflict is the
+		// UID check finding no post.
+		return nil, fmt.Errorf("applying labels to post %s: %w: %w", name, errPostGone, err)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("applying labels to post %s: %w", name, err)
 	}
 	return u, nil
@@ -638,7 +605,13 @@ func (s *Syncer) applyStatus(ctx context.Context, name string, st SyncedStatus) 
 		"metadata":   map[string]any{"name": name},
 		"status":     status,
 	}}
-	if err := s.Client.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldManager), client.ForceOwnership); err != nil {
+	// The status subresource never creates a post: a missing one is
+	// NotFound.
+	err = s.Client.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldManager), client.ForceOwnership)
+	if apierrors.IsNotFound(err) {
+		return fmt.Errorf("applying status to post %s: %w: %w", name, errPostGone, err)
+	}
+	if err != nil {
 		return fmt.Errorf("applying status to post %s: %w", name, err)
 	}
 	return nil
