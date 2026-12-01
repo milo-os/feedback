@@ -221,10 +221,9 @@ func (c *Consumer) Run(ctx context.Context, cons jetstream.Consumer) error {
 	}
 	stop := sync.OnceFunc(it.Stop)
 	defer stop()
-	go func() {
-		<-ctx.Done()
-		stop()
-	}()
+	// Stop the iterator when ctx ends, and no longer once this Run has:
+	// Start calls Run again for each rebind under the same ctx.
+	defer context.AfterFunc(ctx, stop)()
 	maxDeliver, maxAckPending, ackWait := 0, 0, 30*time.Second
 	if info := cons.CachedInfo(); info != nil {
 		maxDeliver, maxAckPending = info.Config.MaxDeliver, info.Config.MaxAckPending

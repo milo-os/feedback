@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
+	"go.miloapis.com/feedback/internal/ghwebhook"
 	"go.miloapis.com/feedback/internal/github"
 	v1 "go.miloapis.com/feedback/pkg/apis/feedback/v1alpha1"
 )
@@ -432,6 +434,91 @@ func TestSweepWithRefusedSearchResults(t *testing.T) {
 	ready := meta.FindStatusCondition(got.Status.Conditions, v1.FeedbackSourceConditionReady)
 	if ready == nil || ready.Reason != v1.FeedbackSourceReasonSyncFailed || !strings.Contains(ready.Message, "refused") {
 		t.Errorf("Ready = %+v, want SyncFailed naming the refusal", ready)
+	}
+}
+
+// TestSweepKeepsRemovals removes a post through a webhook
+// while a sweep that read its issue earlier is running. The sweep finishes
+// last and must not recreate the post from what it read, nor do later
+// sweeps while GitHub's search still returns the issue's old state.
+func TestSweepKeepsRemovals(t *testing.T) {
+	c := milo(t)
+	gh := newFakeGitHub()
+	src := sweepSource(t, c)
+	s := newSyncer(c, gh)
+	r := &SourceReconciler{Client: c, Syncer: s, Interval: 7 * time.Minute}
+	h := &WebhookHandler{Client: c, Syncer: s}
+	is := sweepIssue(t, src, "enhancements", 1)
+	gh.put(is)
+	name := v1.PostName(is.Org, is.Repo, is.Number)
+	syncIssue(t, s, src, is, Created)
+
+	public := *is
+	webhook := func() {
+		t.Helper()
+		ev := &ghwebhook.Event{Delivery: "privatized", Name: "issues", Action: "edited", Kind: ghwebhook.KindIssue,
+			Org: is.Org, Repo: is.Repo, Number: is.Number}
+		if out, err := h.Handle(context.Background(), ev); err != nil || out != OutcomeSynced {
+			t.Fatalf("webhook: %s, %v", out, err)
+		}
+	}
+	var once sync.Once
+	gh.afterSearch = func() {
+		// After the sweep's first search returned the issue: the repository
+		// is made private, search hasn't caught up, and the webhook event
+		// for it removes the post.
+		once.Do(func() {
+			private := *is
+			private.Visibility = "private"
+			gh.put(&private)
+			gh.mu.Lock()
+			gh.lagging = map[string]github.Issue{key(is.Org, is.Repo, is.Number): public}
+			gh.mu.Unlock()
+			webhook()
+			wantGone(t, c, name)
+		})
+	}
+	reconcileSource(t, r, src)
+	wantGone(t, c, name)
+
+	// Later sweeps still find the issue public in search.
+	reconcileSource(t, r, src)
+	wantGone(t, c, name)
+
+	// Once the repository is public again, the next sweep brings it back.
+	gh.put(&public)
+	gh.mu.Lock()
+	gh.lagging = nil
+	gh.mu.Unlock()
+	reconcileSource(t, r, src)
+	getPost(t, c, name)
+}
+
+// TestSyncLocksEachPost holds a post's lock and checks a sync of it waits
+// for it, while a sync of another post doesn't.
+func TestSyncLocksEachPost(t *testing.T) {
+	s := &Syncer{}
+	unlock := s.lock("a")
+	other := make(chan struct{})
+	go func() { s.lock("b")(); close(other) }()
+	select {
+	case <-other:
+	case <-time.After(5 * time.Second):
+		t.Fatal("locking another post waited")
+	}
+	same := make(chan struct{})
+	go func() { s.lock("a")(); close(same) }()
+	select {
+	case <-same:
+		t.Fatal("locking the same post didn't wait")
+	case <-time.After(100 * time.Millisecond):
+	}
+	unlock()
+	<-same
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.locks) != 0 {
+		t.Errorf("%d locks left", len(s.locks))
 	}
 }
 

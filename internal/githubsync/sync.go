@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -90,6 +91,82 @@ type Syncer struct {
 	GitHub GitHub
 	// Now defaults to time.Now.
 	Now func() time.Time
+
+	mu sync.Mutex
+	// locks serialise syncing each post, by name, between sweeps and
+	// webhook events.
+	locks map[string]*postLock
+	// removed holds when a read last decided a post shouldn't exist, by
+	// name, for RemovedTTL.
+	removed map[string]time.Time
+}
+
+// RemovedTTL is how long a decision that a post shouldn't exist makes
+// syncs from searches re-read its issue before writing it. Search results
+// can be as old as a sweep, and GitHub's search index lags behind changes.
+const RemovedTTL = time.Hour
+
+type postLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lock locks syncing the post name and returns its unlock.
+func (s *Syncer) lock(name string) func() {
+	s.mu.Lock()
+	if s.locks == nil {
+		s.locks = map[string]*postLock{}
+	}
+	l := s.locks[name]
+	if l == nil {
+		l = &postLock{}
+		s.locks[name] = l
+	}
+	l.refs++
+	s.mu.Unlock()
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if l.refs--; l.refs == 0 {
+			delete(s.locks, name)
+		}
+	}
+}
+
+// markRemoved records that a read decided post name shouldn't exist.
+func (s *Syncer) markRemoved(name string) {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.removed == nil {
+		s.removed = map[string]time.Time{}
+	}
+	for n, at := range s.removed {
+		if now.Sub(at) >= RemovedTTL {
+			delete(s.removed, n)
+		}
+	}
+	s.removed[name] = now
+}
+
+// recentlyRemoved reports whether a read decided post name shouldn't exist
+// within RemovedTTL.
+func (s *Syncer) recentlyRemoved(name string) bool {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	at, ok := s.removed[name]
+	return ok && now.Sub(at) < RemovedTTL
+}
+
+// clearRemoved forgets a decision that post name shouldn't exist, once a
+// direct read of its issue says it should.
+func (s *Syncer) clearRemoved(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.removed, name)
 }
 
 // Result says what syncing an issue did to its post.
@@ -145,7 +222,16 @@ func statusField(src *v1.FeedbackSource) string {
 // posts are left to that org's source. When the new location won't have a
 // post (a private or excluded repository, or an org no source includes it
 // from), the old post is deleted instead.
+//
+// Syncing a post is serialised with every other sync of it, and a decision
+// that it shouldn't exist wins over issues read before it: see Sync.
 func (s *Syncer) SyncIssue(ctx context.Context, src *v1.FeedbackSource, repo string, number int32) (Result, error) {
+	defer s.lock(v1.PostName(src.Spec.GitHub.Org, repo, number))()
+	return s.syncIssue(ctx, src, repo, number)
+}
+
+// syncIssue is SyncIssue with the post's lock held.
+func (s *Syncer) syncIssue(ctx context.Context, src *v1.FeedbackSource, repo string, number int32) (Result, error) {
 	org := src.Spec.GitHub.Org
 	name := v1.PostName(org, repo, number)
 	is, err := s.GitHub.Issue(ctx, src.Spec.GitHub.InstallationID, org, repo, number, statusField(src))
@@ -159,7 +245,7 @@ func (s *Syncer) SyncIssue(ctx context.Context, src *v1.FeedbackSource, repo str
 		// GitHub answers for a transferred issue from its new location.
 		return s.syncMoved(ctx, src, name, is)
 	}
-	results, err := s.Sync(ctx, src, []*github.Issue{is})
+	results, err := s.sync(ctx, src, []*github.Issue{is}, true, name)
 	if err != nil {
 		return "", err
 	}
@@ -173,7 +259,7 @@ func (s *Syncer) syncMoved(ctx context.Context, src *v1.FeedbackSource, name str
 	target := v1.PostName(is.Org, is.Repo, is.Number)
 	var targetRes Result
 	if strings.EqualFold(is.Org, src.Spec.GitHub.Org) {
-		results, err := s.Sync(ctx, src, []*github.Issue{is})
+		results, err := s.sync(ctx, src, []*github.Issue{is}, true, name)
 		if err != nil {
 			return "", err
 		}
@@ -226,7 +312,21 @@ func kept(res Result) bool {
 // returned. The results are in the order of issues. An issue that fails to
 // sync has an empty result; the rest are still synced, and the errors are
 // returned joined.
+//
+// The issues may be older than what other syncs have since read, and
+// GitHub's search index lags behind changes. So a post a read decided
+// shouldn't exist, within RemovedTTL, isn't written from them: its issue is
+// read again, as SyncIssue does, and that read decides. Each post's sync
+// holds its lock, so another sync can't land between that check and the
+// write.
 func (s *Syncer) Sync(ctx context.Context, src *v1.FeedbackSource, issues []*github.Issue) ([]Result, error) {
+	return s.sync(ctx, src, issues, false, "")
+}
+
+// sync syncs issues. fresh says they were just read directly from GitHub,
+// not from a search. The caller holds the lock of post locked, if any; sync
+// takes every other post's.
+func (s *Syncer) sync(ctx context.Context, src *v1.FeedbackSource, issues []*github.Issue, fresh bool, locked string) ([]Result, error) {
 	refused, err := s.readProjectItems(ctx, src, issues)
 	if refused == nil {
 		return nil, err
@@ -244,7 +344,7 @@ func (s *Syncer) Sync(ctx context.Context, src *v1.FeedbackSource, issues []*git
 			// Without its project items, the issue's status is unknown.
 			continue
 		}
-		res, err := s.syncOne(ctx, src, is)
+		res, err := s.syncLocked(ctx, src, is, fresh, locked)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -299,12 +399,36 @@ func (s *Syncer) readProjectItems(ctx context.Context, src *v1.FeedbackSource, i
 	return refused, nil
 }
 
-func (s *Syncer) syncOne(ctx context.Context, src *v1.FeedbackSource, is *github.Issue) (Result, error) {
+// syncLocked syncs one issue holding its post's lock, unless the caller
+// already holds it.
+func (s *Syncer) syncLocked(ctx context.Context, src *v1.FeedbackSource, is *github.Issue, fresh bool, locked string) (Result, error) {
+	if name := v1.PostName(is.Org, is.Repo, is.Number); name != locked {
+		defer s.lock(name)()
+	}
+	return s.syncOne(ctx, src, is, fresh)
+}
+
+func (s *Syncer) syncOne(ctx context.Context, src *v1.FeedbackSource, is *github.Issue, fresh bool) (Result, error) {
 	name := v1.PostName(is.Org, is.Repo, is.Number)
 	if !strings.EqualFold(is.Org, src.Spec.GitHub.Org) {
 		// Another org's source owns this issue's post.
 		return Skipped, nil
 	}
+	if !fresh && s.recentlyRemoved(name) {
+		// A read since may have removed the post. Read the issue again
+		// rather than bring the post back from an older read.
+		logf.FromContext(ctx).V(1).Info("Reading again an issue whose post was removed", "post", name)
+		return s.syncIssue(ctx, src, is.Repo, is.Number)
+	}
+	res, err := s.write(ctx, src, is, name)
+	if fresh && kept(res) {
+		s.clearRemoved(name)
+	}
+	return res, err
+}
+
+// write makes post name match is.
+func (s *Syncer) write(ctx context.Context, src *v1.FeedbackSource, is *github.Issue, name string) (Result, error) {
 	var post v1.Post
 	err := s.reader().Get(ctx, client.ObjectKey{Name: name}, &post)
 	exists := err == nil
@@ -319,6 +443,7 @@ func (s *Syncer) syncOne(ctx context.Context, src *v1.FeedbackSource, is *github
 	}
 	if ok, why := Match(&src.Spec.GitHub, is); !ok {
 		if !exists {
+			s.markRemoved(name)
 			return Skipped, nil
 		}
 		return s.remove(ctx, name, why)
@@ -415,6 +540,7 @@ func (s *Syncer) markMoved(ctx context.Context, name, target string) (Result, er
 // remove deletes a post that no longer matches, if there is one. The
 // operator keeps its votes for 30 days in case it comes back.
 func (s *Syncer) remove(ctx context.Context, name, why string) (Result, error) {
+	s.markRemoved(name)
 	var post v1.Post
 	err := s.reader().Get(ctx, client.ObjectKey{Name: name}, &post)
 	if apierrors.IsNotFound(err) {

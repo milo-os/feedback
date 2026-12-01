@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -429,4 +431,77 @@ func TestConsumerFindsARecreatedConsumer(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Errorf("Start: %v", err)
 	}
+}
+
+// consumerGoroutines counts the goroutines running in Consumer.Run or a
+// function it started.
+func consumerGoroutines() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	count := 0
+	for g := range strings.SplitSeq(string(buf), "\n\n") {
+		if strings.Contains(g, "githubsync.(*Consumer).Run") {
+			count++
+		}
+	}
+	return count
+}
+
+// TestConsumerRebindsWithoutLeaking recreates the durable consumer again
+// and again under one Start: each rebind's Run leaves nothing running
+// behind it.
+func TestConsumerRebindsWithoutLeaking(t *testing.T) {
+	js, _ := eventStream(t, 5)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rec := newRecorder()
+	done := make(chan error, 1)
+	go func() { done <- (&Consumer{JS: js, Handler: rec, BindRetry: 20 * time.Millisecond}).Start(ctx) }()
+	handled := func(n int) {
+		t.Helper()
+		eventually(t, fmt.Sprintf("%d events handled", n), func() error {
+			if got := rec.count(); got != n {
+				return fmt.Errorf("%d handled", got)
+			}
+			return nil
+		})
+	}
+	publish(t, js, itemEvent("enhancements", 1, "bind-0"))
+	handled(1)
+	base := consumerGoroutines()
+	for i := 1; i <= 5; i++ {
+		if err := js.DeleteConsumer(ctx, ghwebhook.DefaultStream, DefaultConsumer); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := js.CreateConsumer(ctx, ghwebhook.DefaultStream, jetstream.ConsumerConfig{
+			Durable: DefaultConsumer, AckPolicy: jetstream.AckExplicitPolicy,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		publish(t, js, itemEvent("enhancements", int32(i+1), fmt.Sprintf("bind-%d", i)))
+		handled(i + 1)
+	}
+	eventually(t, "only the current Run's goroutines are left", func() error {
+		if n := consumerGoroutines(); n != base {
+			return fmt.Errorf("%d goroutines in Consumer.Run after 5 rebinds, %d after the first bind", n, base)
+		}
+		return nil
+	})
+	cancel()
+	if err := <-done; err != nil {
+		t.Errorf("Start: %v", err)
+	}
+	eventually(t, "nothing is left after Start returns", func() error {
+		if n := consumerGoroutines(); n != 0 {
+			return fmt.Errorf("%d goroutines in Consumer.Run", n)
+		}
+		return nil
+	})
 }

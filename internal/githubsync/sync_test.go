@@ -99,6 +99,13 @@ type fakeGitHub struct {
 	installations map[string]int64
 	// nodeReads are the installations IssueByNodeID was called with.
 	nodeReads []int64
+	// lagging are what SearchIssues returns for these keys instead of the
+	// issue, as when GitHub's search index hasn't caught up.
+	lagging map[string]github.Issue
+	// afterSearch, if set, is called after each search returns.
+	afterSearch func()
+	// issueReads counts Issue calls.
+	issueReads int
 }
 
 func newFakeGitHub() *fakeGitHub {
@@ -119,6 +126,7 @@ func (f *fakeGitHub) put(is *github.Issue) {
 func (f *fakeGitHub) Issue(_ context.Context, installationID int64, owner, repo string, number int32, _ string) (*github.Issue, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.issueReads++
 	if installationID == 0 {
 		return nil, fmt.Errorf("no installation")
 	}
@@ -157,7 +165,15 @@ func (f *fakeGitHub) ProjectItems(_ context.Context, org string, ids []string, _
 
 // SearchIssues returns every public issue in the org the query names,
 // without parsing the rest: Match does the filtering.
-func (f *fakeGitHub) SearchIssues(_ context.Context, _ int64, query, _ string, _ time.Time) ([]github.Issue, error) {
+func (f *fakeGitHub) SearchIssues(ctx context.Context, id int64, query, field string, now time.Time) ([]github.Issue, error) {
+	out, err := f.search(query)
+	if f.afterSearch != nil {
+		f.afterSearch()
+	}
+	return out, err
+}
+
+func (f *fakeGitHub) search(query string) ([]github.Issue, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.searches++
@@ -167,6 +183,9 @@ func (f *fakeGitHub) SearchIssues(_ context.Context, _ int64, query, _ string, _
 	org, _, _ := strings.Cut(strings.TrimPrefix(query, "org:"), " ")
 	var out []github.Issue
 	for k, is := range f.issues {
+		if lag, ok := f.lagging[k]; ok {
+			is = &lag
+		}
 		if strings.EqualFold(is.Org, org) && is.Visibility == "public" && !f.unindexed[k] {
 			cp := *is
 			cp.Labels = slices.Clone(is.Labels)
