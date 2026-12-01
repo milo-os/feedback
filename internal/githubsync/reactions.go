@@ -9,10 +9,8 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"go.miloapis.com/feedback/internal/github"
@@ -162,18 +160,14 @@ func inDelivery(p *v1.Post) bool {
 	return false
 }
 
-// maxReactionAttempts bounds SyncReactions' applies when the post keeps
-// changing under it.
-const maxReactionAttempts = 3
-
 // SyncReactions reads who reacted 👍 to a post's issue and applies the count
 // and the reactions to status.votes.github and githubReactions, as
 // ReactionsFieldManager. The operator counts them into the post's total.
 //
 // It holds the post's lock, like every other sync of it, and applies only
-// to the post it was given: if that post is gone or was replaced by another
-// of the same name, nothing is written. A transferred issue is left to
-// SyncIssue.
+// to the post it was given (see applyStatusTo): if that post is gone or was
+// replaced by another of the same name, nothing is written. A transferred
+// issue is left to SyncIssue.
 func (s *Syncer) SyncReactions(ctx context.Context, src *v1.FeedbackSource, post *v1.Post) (Result, error) {
 	defer s.lock(post.Name)()
 	gh := post.Status.GitHub
@@ -207,38 +201,17 @@ func (s *Syncer) SyncReactions(ctx context.Context, src *v1.FeedbackSource, post
 		}
 		votes["githubReactions"] = list
 	}
-	// The status subresource ignores metadata.uid, so the apply is pinned
-	// to the post's resourceVersion instead: it fails, rather than write
-	// another post of the same name, if the post changed. Then the post is
-	// read again, and applied to only if it is still the same one.
-	cur := post
-	for attempt := 1; ; attempt++ {
-		u := &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": v1.SchemeGroupVersion.String(),
-			"kind":       "Post",
-			"metadata":   map[string]any{"name": post.Name, "resourceVersion": cur.ResourceVersion},
-			"status":     map[string]any{"votes": votes},
-		}}
-		err = s.Client.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(ReactionsFieldManager), client.ForceOwnership)
-		if apierrors.IsNotFound(err) {
-			return Skipped, nil
-		}
-		if !apierrors.IsConflict(err) || attempt == maxReactionAttempts {
-			break
-		}
-		var again v1.Post
-		err = s.reader().Get(ctx, client.ObjectKey{Name: post.Name}, &again)
-		if apierrors.IsNotFound(err) {
-			return Skipped, nil
-		}
-		if err != nil {
-			return "", fmt.Errorf("reading post %s: %w", post.Name, err)
-		}
-		if again.UID != post.UID || again.DeletionTimestamp != nil {
-			// Replaced: a later sweep reads the new post's reactions.
-			return Skipped, nil
-		}
-		cur = &again
+	u := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": v1.SchemeGroupVersion.String(),
+		"kind":       "Post",
+		"metadata":   map[string]any{"name": post.Name},
+		"status":     map[string]any{"votes": votes},
+	}}
+	err = applyStatusTo(ctx, s.Client, u, post.UID, post.ResourceVersion, ReactionsFieldManager)
+	if errors.Is(err, errGone) {
+		// The post is gone or was replaced; a later sweep reads the new
+		// one's reactions.
+		return Skipped, nil
 	}
 	if err != nil {
 		return "", fmt.Errorf("applying reactions to post %s: %w", post.Name, err)

@@ -203,7 +203,7 @@ func (h *WebhookHandler) statusInterval() time.Duration {
 }
 
 // markWebhook sets the source's lastWebhookAt, at most once a
-// StatusInterval. A failed write is logged, not returned: the event was
+// StatusInterval, on src only (see applyStatusTo). A failed write is logged, not returned: the event was
 // handled, and the next one writes it.
 func (h *WebhookHandler) markWebhook(ctx context.Context, src *v1.FeedbackSource) {
 	now := h.Syncer.now().UTC().Truncate(time.Second)
@@ -219,7 +219,12 @@ func (h *WebhookHandler) markWebhook(ctx context.Context, src *v1.FeedbackSource
 		"metadata":   map[string]any{"name": src.Name},
 		"status":     map[string]any{"lastWebhookAt": metav1.NewTime(now).Format(time.RFC3339)},
 	}}
-	if err := h.Client.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(WebhookFieldManager), client.ForceOwnership); err != nil {
+	err := applyStatusTo(ctx, h.Client, u, src.UID, src.ResourceVersion, WebhookFieldManager)
+	if errors.Is(err, errGone) {
+		logf.FromContext(ctx).V(1).Info("Not writing lastWebhookAt to a source that is gone", "source", src.Name, "reason", err.Error())
+		return
+	}
+	if err != nil {
 		logf.FromContext(ctx).Error(err, "Writing lastWebhookAt", "source", src.Name)
 		return
 	}

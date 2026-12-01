@@ -298,8 +298,10 @@ func kept(res Result) bool {
 // a post. When the post doesn't exist, its issue is read again, as
 // SyncIssue does, and that read decides. And no update creates one: an
 // update applies only to the post it read, by UID, so a post the cache
-// still has after it was deleted isn't brought back (see applyLabels).
-// Neither needs anything remembered, so both hold in a new process.
+// still has after it was deleted isn't brought back, and one created again
+// under the same name isn't given the old one's status (see applyLabels and
+// applyStatusTo). Neither needs anything remembered, so both hold in a new
+// process.
 //
 // Each post's sync holds its lock, so another sync can't land between
 // these checks and the write.
@@ -436,7 +438,7 @@ func (s *Syncer) write(ctx context.Context, src *v1.FeedbackSource, is *github.I
 	}
 
 	res, err := s.update(ctx, &post, want.Labels, want.Status, Updated)
-	if errors.Is(err, errPostGone) {
+	if errors.Is(err, errGone) {
 		// The cache still had a post that has since been deleted.
 		if !fresh {
 			// An older read can't bring it back: a current one decides.
@@ -448,22 +450,23 @@ func (s *Syncer) write(ctx context.Context, src *v1.FeedbackSource, is *github.I
 	return res, err
 }
 
-// errPostGone is update's error when the post it read no longer exists.
-var errPostGone = errors.New("the post no longer exists")
-
 // update applies labels and status to post where they differ from them,
 // and reports changed if it applied either. It only ever writes to post
-// itself: if post is gone, the error is errPostGone and nothing is created.
+// itself: if post is gone, or another post has its name, the error is
+// errGone and nothing is written.
 func (s *Syncer) update(ctx context.Context, post *v1.Post, labels map[string]string, st SyncedStatus, changed Result) (Result, error) {
 	res := Unchanged
+	rv := post.ResourceVersion
 	if !sameLabels(syncLabels(post.Labels), labels) {
-		if _, err := s.applyLabels(ctx, post.Name, labels, post.UID); err != nil {
+		got, err := s.applyLabels(ctx, post.Name, labels, post.UID)
+		if err != nil {
 			return "", err
 		}
+		rv = got.GetResourceVersion()
 		res = changed
 	}
 	if !equality.Semantic.DeepEqual(fromPost(&post.Status), st) {
-		if err := s.applyStatus(ctx, post.Name, st); err != nil {
+		if err := s.applyStatus(ctx, post.Name, st, post.UID, rv); err != nil {
 			return "", err
 		}
 		res = changed
@@ -480,15 +483,15 @@ func olderThanPost(is *github.Issue, post *v1.Post) bool {
 }
 
 // create creates the post by applying its labels, which keeps every field
-// feedback-sync sets owned by its apply, then applies its status. The post
-// may already exist when the read said it didn't (a stale cache, or another
-// writer); it is Updated then.
+// feedback-sync sets owned by its apply, then applies its status to the
+// post the labels went to. The post may already exist when the read said it
+// didn't (a stale cache, or another writer); it is Updated then.
 func (s *Syncer) create(ctx context.Context, name string, want DesiredPost) (Result, error) {
 	got, err := s.applyLabels(ctx, name, want.Labels, "")
 	if err != nil {
 		return "", err
 	}
-	if err := s.applyStatus(ctx, name, want.Status); err != nil {
+	if err := s.applyStatus(ctx, name, want.Status, got.GetUID(), got.GetResourceVersion()); err != nil {
 		return "", err
 	}
 	if _, synced, _ := unstructured.NestedMap(got.Object, "status", "github"); synced {
@@ -520,7 +523,7 @@ func (s *Syncer) markMoved(ctx context.Context, name, target string) (Result, er
 	st.MergedInto = target
 
 	res, err := s.update(ctx, &post, labels, st, Moved)
-	if errors.Is(err, errPostGone) {
+	if errors.Is(err, errGone) {
 		return Skipped, nil
 	}
 	if res == Moved {
@@ -577,12 +580,11 @@ func sameLabels(a, b map[string]string) bool {
 	return true
 }
 
-// applyLabels applies the post's labels, creating the post if there is none,
-// and returns the post as the API server has it after the apply.
-// applyLabels applies the labels feedback-sync owns to post name. An apply
+// applyLabels applies the labels feedback-sync owns to post name, and
+// returns the post as the API server has it after the apply. An apply
 // creates the post if it doesn't exist, so with uid it applies only to
 // that post: the API server refuses it, rather than create the post, when
-// the post is gone (errPostGone) or has been replaced.
+// the post is gone or another has its name (errGone).
 func (s *Syncer) applyLabels(ctx context.Context, name string, labels map[string]string, uid types.UID) (*unstructured.Unstructured, error) {
 	l := make(map[string]any, len(labels))
 	for k, v := range labels {
@@ -598,10 +600,8 @@ func (s *Syncer) applyLabels(ctx context.Context, name string, labels map[string
 		"metadata":   meta,
 	}}
 	err := s.Client.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldManager), client.ForceOwnership)
-	if uid != "" && (apierrors.IsConflict(err) || apierrors.IsNotFound(err)) {
-		// With ForceOwnership and no resourceVersion, a conflict is the
-		// UID check finding no post.
-		return nil, fmt.Errorf("applying labels to post %s: %w: %w", name, errPostGone, err)
+	if uid != "" && uidRefused(err) {
+		return nil, fmt.Errorf("applying labels to post %s: %w: %w", name, errGone, err)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("applying labels to post %s: %w", name, err)
@@ -609,7 +609,9 @@ func (s *Syncer) applyLabels(ctx context.Context, name string, labels map[string
 	return u, nil
 }
 
-func (s *Syncer) applyStatus(ctx context.Context, name string, st SyncedStatus) error {
+// applyStatus applies st to post name, the one with uid and, when it was
+// read, resourceVersion rv (see applyStatusTo).
+func (s *Syncer) applyStatus(ctx context.Context, name string, st SyncedStatus, uid types.UID, rv string) error {
 	now := metav1.NewTime(s.now().UTC().Truncate(time.Second))
 	st.LastSyncedAt = &now
 	raw, err := json.Marshal(st)
@@ -626,13 +628,7 @@ func (s *Syncer) applyStatus(ctx context.Context, name string, st SyncedStatus) 
 		"metadata":   map[string]any{"name": name},
 		"status":     status,
 	}}
-	// The status subresource never creates a post: a missing one is
-	// NotFound.
-	err = s.Client.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldManager), client.ForceOwnership)
-	if apierrors.IsNotFound(err) {
-		return fmt.Errorf("applying status to post %s: %w: %w", name, errPostGone, err)
-	}
-	if err != nil {
+	if err := applyStatusTo(ctx, s.Client, u, uid, rv, FieldManager); err != nil {
 		return fmt.Errorf("applying status to post %s: %w", name, err)
 	}
 	return nil

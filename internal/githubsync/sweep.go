@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -116,6 +117,9 @@ type SourceReconciler struct {
 }
 
 type unwrittenStatus struct {
+	// uid and generation are the swept source's. A source created again
+	// under the same name is swept, not given this status.
+	uid        types.UID
 	generation int64
 	status     sourceStatus
 }
@@ -249,7 +253,7 @@ func (r *SourceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 	now := r.Syncer.now()
 	st, unwritten := statusOf(&src), false
-	if u, ok := r.takeUnwritten(src.Name); ok && u.generation == src.Generation {
+	if u, ok := r.takeUnwritten(src.Name); ok && u.uid == src.UID && u.generation == src.Generation {
 		st, unwritten = u.status, true
 	}
 	p := r.plan(&src, &st, now)
@@ -413,7 +417,7 @@ func (r *SourceReconciler) finish(ctx context.Context, src *v1.FeedbackSource, s
 		if r.unwritten == nil {
 			r.unwritten = map[string]unwrittenStatus{}
 		}
-		r.unwritten[src.Name] = unwrittenStatus{generation: src.Generation, status: st}
+		r.unwritten[src.Name] = unwrittenStatus{uid: src.UID, generation: src.Generation, status: st}
 		r.mu.Unlock()
 		return ctrl.Result{RequeueAfter: max(min(r.retry(), until), time.Second)}, nil
 	}
@@ -721,7 +725,8 @@ func (st *sourceStatus) setReady(src *v1.FeedbackSource, status metav1.Condition
 
 // writeStatus applies st and the installation's current rate limit. Every
 // field is applied each time: an apply drops what its manager applied
-// before and left out.
+// before and left out. It writes only to src: if src is gone, or another
+// source has its name, nothing is written (see applyStatusTo).
 func (r *SourceReconciler) writeStatus(ctx context.Context, src *v1.FeedbackSource, st sourceStatus) error {
 	if rl := r.Syncer.GitHub.RateLimit(src.Spec.GitHub.InstallationID); rl != nil {
 		st.RateLimit = &v1.RateLimitStatus{Remaining: int32(rl.Remaining), ResetAt: metav1.NewTime(rl.ResetAt.UTC())}
@@ -740,7 +745,12 @@ func (r *SourceReconciler) writeStatus(ctx context.Context, src *v1.FeedbackSour
 		"metadata":   map[string]any{"name": src.Name},
 		"status":     status,
 	}}
-	if err := r.Client.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldManager), client.ForceOwnership); err != nil {
+	err = applyStatusTo(ctx, r.Client, u, src.UID, src.ResourceVersion, FieldManager)
+	if errors.Is(err, errGone) {
+		logf.FromContext(ctx).V(1).Info("Not writing the status of a source that is gone", "source", src.Name, "reason", err.Error())
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("writing the status of FeedbackSource %s: %w", src.Name, err)
 	}
 	return nil
