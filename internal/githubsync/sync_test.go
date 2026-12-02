@@ -116,10 +116,23 @@ type fakeGitHub struct {
 	thumbsUpReads []string
 	// projectReads are the IDs ProjectItems was asked for, per call.
 	projectReads [][]string
+	// milestones and discussions are what the fake has, by key.
+	milestones  map[string]*github.Milestone
+	discussions map[string]*github.Discussion
+	// listedMilestones are what Milestones returns for these keys instead
+	// of the milestone, as when a listing was read before a change.
+	listedMilestones map[string]github.Milestone
+	// privateRepos are "org/repo" keys of repositories that aren't public.
+	privateRepos map[string]bool
+	// milestoneReads and discussionReads are the keys read directly.
+	milestoneReads, discussionReads []string
+	// listings counts Milestones and DiscussionCategory calls.
+	listings int
 }
 
 func newFakeGitHub() *fakeGitHub {
-	return &fakeGitHub{issues: map[string]*github.Issue{}, projects: map[string][]github.ProjectItem{}, unindexed: map[string]bool{}, fail: map[string]error{}, reactions: map[string][]github.Reaction{}}
+	return &fakeGitHub{issues: map[string]*github.Issue{}, projects: map[string][]github.ProjectItem{}, unindexed: map[string]bool{}, fail: map[string]error{}, reactions: map[string][]github.Reaction{},
+		milestones: map[string]*github.Milestone{}, discussions: map[string]*github.Discussion{}, listedMilestones: map[string]github.Milestone{}, privateRepos: map[string]bool{}}
 }
 
 func key(org, repo string, n int32) string {

@@ -72,6 +72,9 @@ func init() {
 //     (SweepReactions). It runs with a search sweep, so the Ready condition
 //     always describes a search.
 //
+// Each search sweep also syncs the source's releases and changelog entries
+// (sweepMirrors).
+//
 // When each kind last ran is kept on the source's status, so the schedule
 // survives a restart. Results are reported on the status too.
 type SourceReconciler struct {
@@ -568,6 +571,12 @@ func (r *SourceReconciler) SweepUpdated(ctx context.Context, src *v1.FeedbackSou
 			synced++
 		}
 	}
+	if err := r.sweepMirrors(ctx, src, false); err != nil {
+		if _, ok := errors.AsType[*github.RateLimitError](err); ok {
+			return synced, err
+		}
+		itemErrs = append(itemErrs, err)
+	}
 	if len(itemErrs) > 0 {
 		return synced, &ItemsFailedError{Err: errors.Join(itemErrs...)}
 	}
@@ -665,10 +674,44 @@ func (r *SourceReconciler) Sweep(ctx context.Context, src *v1.FeedbackSource) (i
 			synced++
 		}
 	}
+	if err := r.sweepMirrors(ctx, src, true); err != nil {
+		if _, ok := errors.AsType[*github.RateLimitError](err); ok {
+			return synced, err
+		}
+		itemErrs = append(itemErrs, err)
+	}
 	if len(itemErrs) > 0 {
 		return synced, &ItemsFailedError{Err: errors.Join(itemErrs...)}
 	}
 	return synced, nil
+}
+
+// sweepMirrors syncs the source's releases and changelog entries after its
+// posts, so they link the posts as they now are (SweepReleases,
+// SweepChangelog). Both are cheap enough to run with every search sweep:
+// one listing of the milestones, and one of the changelog category without
+// bodies. A full sweep re-reads every changelog discussion. Their failures,
+// other than a rate limit, are failures of items in the search sweep: it
+// still finishes, and its watermark stays where it was.
+func (r *SourceReconciler) sweepMirrors(ctx context.Context, src *v1.FeedbackSource, full bool) error {
+	log := logf.FromContext(ctx)
+	var errs []error
+	releases, err := r.SweepReleases(ctx, src)
+	if _, ok := errors.AsType[*github.RateLimitError](err); ok {
+		return err
+	}
+	if err != nil {
+		errs = append(errs, err)
+	}
+	entries, err := r.SweepChangelog(ctx, src, full)
+	if _, ok := errors.AsType[*github.RateLimitError](err); ok {
+		return err
+	}
+	if err != nil {
+		errs = append(errs, err)
+	}
+	log.V(1).Info("Swept releases and changelog entries", "releases", releases, "changelogEntries", entries, "full", full)
+	return errors.Join(errs...)
 }
 
 // ownedBy reports whether a post is for an issue in org.

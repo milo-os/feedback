@@ -1,8 +1,24 @@
 package v1alpha1
 
 import (
+	"fmt"
+	"strings"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+// ReleaseName is the name of the Release for a GitHub milestone:
+// "<org>.<repository>.<number>", lower-cased. The milestone number never
+// changes, so neither does the name when the milestone is renamed.
+func ReleaseName(org, repository string, number int32) string {
+	return fmt.Sprintf("%s.%s.%d", strings.ToLower(org), strings.ToLower(repository), number)
+}
+
+// ChangelogEntryName is the name of the ChangelogEntry for a GitHub
+// discussion: "<org>.<repository>.<number>", lower-cased.
+func ChangelogEntryName(org, repository string, number int32) string {
+	return fmt.Sprintf("%s.%s.%d", strings.ToLower(org), strings.ToLower(repository), number)
+}
 
 // +kubebuilder:object:root=true
 // +kubebuilder:resource:scope=Cluster
@@ -37,7 +53,8 @@ type ReleaseStatus struct {
 	Shipped bool `json:"shipped,omitempty"`
 	// +optional
 	DescriptionHTML string `json:"descriptionHTML,omitempty"`
-	// CoverImage is a key into the website's static assets.
+	// CoverImage is a key into the website's static assets. feedback-sync
+	// doesn't set it: GitHub has nothing it could come from.
 	// +optional
 	CoverImage string `json:"coverImage,omitempty"`
 	// Posts are the names of posts on the milestone.

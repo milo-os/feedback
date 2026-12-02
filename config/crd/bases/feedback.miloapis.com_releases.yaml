@@ -55,7 +55,9 @@ spec:
               codename:
                 type: string
               coverImage:
-                description: CoverImage is a key into the website's static assets.
+                description: |-
+                  CoverImage is a key into the website's static assets. feedback-sync
+                  doesn't set it: GitHub has nothing it could come from.
                 type: string
               descriptionHTML:
                 type: string
@@ -69,6 +71,13 @@ spec:
                     description: Number is the issue, milestone or discussion number.
                     format: int32
                     type: integer
+                  updatedAt:
+                    description: |-
+                      UpdatedAt is when GitHub last changed the milestone or discussion, as
+                      of the read feedback-sync last synced from. An older read is never
+                      written over a newer one.
+                    format: date-time
+                    type: string
                   url:
                     description: URL is the HTML URL on github.com.
                     type: string

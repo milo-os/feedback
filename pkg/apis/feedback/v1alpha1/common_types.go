@@ -1,5 +1,9 @@
 package v1alpha1
 
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
 // Annotations on feedback CRDs that Milo reads.
 const (
 	// ParentContextsAnnotation lists the contexts a resource is discoverable
@@ -67,6 +71,11 @@ type GitHubLink struct {
 	URL string `json:"url"`
 	// Number is the issue, milestone or discussion number.
 	Number int32 `json:"number"`
+	// UpdatedAt is when GitHub last changed the milestone or discussion, as
+	// of the read feedback-sync last synced from. An older read is never
+	// written over a newer one.
+	// +optional
+	UpdatedAt *metav1.Time `json:"updatedAt,omitempty"`
 }
 
 // OwnedName is the name of a user-owned object about a post: the post name

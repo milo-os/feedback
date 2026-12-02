@@ -27,6 +27,8 @@ const (
 	KindIssue Kind = "issue"
 	// KindDiscussion is about one discussion: Org, Repo and Number name it.
 	KindDiscussion Kind = "discussion"
+	// KindMilestone is about one milestone: Org, Repo and Number name it.
+	KindMilestone Kind = "milestone"
 	// KindRepository is about a whole repository, or something shared by
 	// its issues such as a label: Org and Repo name it.
 	KindRepository Kind = "repository"
@@ -52,6 +54,10 @@ type Event struct {
 	Number         int32  `json:"number,omitempty"`
 	// NodeID is a project item's content: the issue's GraphQL node ID.
 	NodeID string `json:"nodeID,omitempty"`
+	// Milestone is the number of the milestone an issues event's issue is
+	// on, or, for "milestoned" and "demilestoned", the one it was added to
+	// or removed from.
+	Milestone int32 `json:"milestone,omitempty"`
 	// ReceivedAt is when feedback-webhook received the delivery.
 	ReceivedAt time.Time `json:"receivedAt"`
 }
@@ -61,6 +67,7 @@ type Event struct {
 //
 //	<prefix>.issue.<org>.<repo>.<number>
 //	<prefix>.discussion.<org>.<repo>.<number>
+//	<prefix>.milestone.<org>.<repo>.<number>
 //	<prefix>.repository.<org>.<repo>
 //	<prefix>.project-item.<org>.<node ID>
 //
@@ -69,7 +76,7 @@ type Event struct {
 func (e *Event) Subject(prefix string) string {
 	parts := []string{prefix, string(e.Kind), token(e.Org)}
 	switch e.Kind {
-	case KindIssue, KindDiscussion:
+	case KindIssue, KindDiscussion, KindMilestone:
 		parts = append(parts, token(e.Repo), strconv.Itoa(int(e.Number)))
 	case KindRepository:
 		parts = append(parts, token(e.Repo))
@@ -130,6 +137,8 @@ type numbered struct {
 	Number int32 `json:"number"`
 	// PullRequest is set on the issue of a pull request comment.
 	PullRequest json.RawMessage `json:"pull_request"`
+	// Milestone is an issue's milestone.
+	Milestone *numbered `json:"milestone"`
 }
 
 type payload struct {
@@ -143,6 +152,7 @@ type payload struct {
 	} `json:"organization"`
 	Issue           *numbered   `json:"issue"`
 	Discussion      *numbered   `json:"discussion"`
+	Milestone       *numbered   `json:"milestone"`
 	ParentIssue     *numbered   `json:"parent_issue"`
 	ParentIssueRepo *repository `json:"parent_issue_repo"`
 	ProjectsV2Item  *struct {
@@ -177,6 +187,15 @@ func Parse(name, delivery string, body []byte) (ev *Event, installation int64, d
 			return nil, installation, DropUnsupported
 		}
 		ev.Kind, ev.Number = KindIssue, p.Issue.Number
+		if name == "issues" {
+			// The issue may be one of its milestone's release's posts.
+			switch {
+			case p.Milestone != nil:
+				ev.Milestone = p.Milestone.Number
+			case p.Issue.Milestone != nil:
+				ev.Milestone = p.Issue.Milestone.Number
+			}
+		}
 	case "sub_issues":
 		// The parent is the post; its sub-issues are its work items.
 		if p.ParentIssue == nil || p.ParentIssueRepo == nil {
@@ -189,7 +208,12 @@ func Parse(name, delivery string, body []byte) (ev *Event, installation int64, d
 			return nil, installation, DropInvalid
 		}
 		ev.Kind, ev.Number = KindDiscussion, p.Discussion.Number
-	case "label", "milestone", "repository":
+	case "milestone":
+		if p.Milestone == nil {
+			return nil, installation, DropInvalid
+		}
+		ev.Kind, ev.Number = KindMilestone, p.Milestone.Number
+	case "label", "repository":
 		ev.Kind = KindRepository
 	case "projects_v2_item":
 		it := p.ProjectsV2Item
@@ -210,7 +234,7 @@ func Parse(name, delivery string, body []byte) (ev *Event, installation int64, d
 	if repo == nil || repo.Name == "" || repo.Owner.Login == "" {
 		return nil, installation, DropInvalid
 	}
-	if (ev.Kind == KindIssue || ev.Kind == KindDiscussion) && ev.Number <= 0 {
+	if (ev.Kind == KindIssue || ev.Kind == KindDiscussion || ev.Kind == KindMilestone) && ev.Number <= 0 {
 		return nil, installation, DropInvalid
 	}
 	// A repository made private is queued, so its posts are removed now

@@ -20,9 +20,10 @@ webhooks, `feedback sync` turns public GitHub issues into posts, and
 The CRDs are defined. The operator sets owners and reviewers in admission,
 reconciles votes, follows, submission reviews and security reports, and
 stores attachments. Activity and search are configured. `feedback-sync`
-syncs posts from GitHub issues on a periodic sweep and from webhooks that
-`feedback-webhook` queues. Releases and changelog entries, write-back, delivery tracking, triage, notifications and
-digests are tracked as sub-issues of the epics.
+syncs posts from GitHub issues, releases from milestones and changelog
+entries from discussions, on a periodic sweep and from webhooks that
+`feedback-webhook` queues. Write-back, delivery tracking, triage,
+notifications and digests are tracked as sub-issues of the epics.
 
 | Resource | Who writes it | Who reads it |
 | --- | --- | --- |
@@ -75,7 +76,8 @@ decided on a `SubmissionReview`.
 ## GitHub sync
 
 `feedback sync` (the `feedback-sync` Deployment) turns public GitHub issues
-into posts, as the "Datum Cloud Feedback" GitHub App. Each `FeedbackSource`
+into posts, milestones into releases and changelog discussions into changelog
+entries, as the "Datum Cloud Feedback" GitHub App. Each `FeedbackSource`
 names one org and its installation, and is named after the org, so there is
 one per org: a sweep treats every post of its org as its own.
 
@@ -137,6 +139,47 @@ one per org: a sweep treats every post of its org as its own.
   deleted; the operator keeps its votes for 30 days. A transferred issue's
   old post is closed and marked merged into the post for its new location,
   so the operator moves its votes and follows there.
+- **Releases.** Each milestone in the source's `milestones.repository`
+  becomes a `Release` named `<org>.<repo>.<milestone number>`, which stays
+  the same when the milestone is renamed. Its status has the title; a
+  codename and version read from it (`October 2026 - "Hedy"` is codename
+  `Hedy`, `Hedy: 2.0` is `Hedy` and `2.0`, `Datum Cloud 1.0` is version
+  `1.0`); `dueOn` as a date; `shipped` when the milestone is closed; the
+  description, which GitHub doesn't render, rendered from markdown without
+  raw HTML and sanitised like post bodies; the posts of the milestone's
+  issues that have posts; and `github` (URL, number, `updatedAt`).
+  `coverImage` isn't set: GitHub has nothing it could come from.
+- **Changelog entries.** Each discussion in the source's `changelog`
+  repository and category (by slug or name) becomes a `ChangelogEntry`
+  named `<org>.<repo>.<discussion number>`, with its title, `publishedAt`,
+  `categories` from its labels through `categoryMapping` (and one
+  `category.feedback.miloapis.com/<category>` label each), the sanitised
+  body, the 👍 count and `github`. `issueRefs` are the issues the body links
+  to, as `<org>/<repo>#<number>`: GitHub renders `#913`,
+  `datum-cloud/enhancements#913` and issue URLs all as links to the issue,
+  and leaves pull requests, discussions and references in code alone. Only
+  issues in public repositories are kept, since the app can see private
+  ones. `posts` are those of them that have posts.
+- **Releases and entries are written as posts are.** Each object's sync
+  holds its lock. Only a direct read of a milestone or discussion creates
+  one; a listing updates objects that exist, and has a new item read again.
+  Labels are applied with the object's UID, so an update never creates one,
+  and status with its UID and resourceVersion (`applyStatusTo`). A read
+  older than the one an object was synced from (`status.github.updatedAt`)
+  is never written over it. A release or entry is deleted when its
+  milestone or discussion is deleted, its repository isn't public, the
+  discussion leaves the category or repository, or the source stops naming
+  the repository.
+- **Release and changelog sweeps.** Every search sweep, full or incremental,
+  then lists the source's milestones (with their issues) and the changelog
+  category's discussions (number, update time and 👍 count, without bodies).
+  Releases are updated from the listing; a discussion is read when its
+  entry is missing, older, or has another 👍 count, and every one is read
+  on a full sweep, so posts created since are linked. Each release or entry
+  the listing didn't return is read on its own before it is deleted. Their
+  failures count as failed items of the search sweep, and a rate limit
+  stops it. `feedback_sync_releases_total{source,result}` and
+  `feedback_sync_changelog_entries_total{source,result}` count them.
 - **Status.** Each source's `Ready` condition, `lastReconcile` (the last
   search sweep, full or incremental), `rateLimit` and `sweeps` are applied
   as `feedback-sync`. `feedback_sync_sweeps_total{source,kind,result}`
@@ -162,9 +205,11 @@ deliveries on `POST /webhook`, and does no more than it must:
   posts go now, not at the next sweep.
 - **Queue.** Each delivery becomes a small JSON event naming its item, with
   no titles, bodies or logins, published to the `FEEDBACK_GITHUB` stream on
-  `feedback.github.<kind>.<org>.<repo>.<number>` (`issue`, `discussion`),
-  `feedback.github.repository.<org>.<repo>` (`label`, `milestone`,
-  `repository`) or `feedback.github.project-item.<org>.<node ID>`. Names are
+  `feedback.github.<kind>.<org>.<repo>.<number>` (`issue`, `discussion`,
+  `milestone`), `feedback.github.repository.<org>.<repo>` (`label`,
+  `repository`) or `feedback.github.project-item.<org>.<node ID>`. An
+  `issues` event also names the issue's milestone (for `milestoned` and
+  `demilestoned`, the one it joined or left). Names are
   lowercased and escaped, so one item's events share a subject and stay in
   order. `X-GitHub-Delivery` is the message ID, so a redelivery within the
   stream's one-hour duplicate window is dropped. It answers 202 once
@@ -178,8 +223,12 @@ deliveries on `POST /webhook`, and does no more than it must:
   each source's installation in turn, starting with the sender's, since the
   datum-cloud project holds milo-os issues too. A repository made private
   or public, renamed, transferred, archived or deleted, or a label renamed
-  or deleted, starts a full sweep of the source. Milestones and discussions wait
-  for releases and changelog sync. A failed event is redelivered after
+  or deleted, starts a full sweep of the source. A `milestone` event in the
+  source's milestones repository re-reads the milestone through
+  `SyncRelease`, and a `discussion` event in its changelog repository the
+  discussion through `SyncChangelogEntry`. An issue that joins or leaves a
+  milestone, or whose post is created or deleted, has its milestone's
+  release re-read too. A failed event is redelivered after
   15 seconds, doubling to 5 minutes, or after a rate limit resets, until
   the consumer's `maxDeliver`; the next sweep syncs whatever is left.
 - **Metrics.** `feedback webhook` serves

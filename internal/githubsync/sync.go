@@ -60,6 +60,24 @@ type GitHub interface {
 	// ThumbsUp reads an issue's 👍 reactions through the installation. It
 	// returns github.ErrNotFound as Issue does.
 	ThumbsUp(ctx context.Context, installationID int64, owner, repo string, number int32) (*github.Reactions, error)
+	// Milestone reads one milestone and the issues on it through the
+	// installation. It returns github.ErrNotFound when the milestone or
+	// its repository is gone or can't be seen.
+	Milestone(ctx context.Context, installationID int64, owner, repo string, number int32) (*github.Milestone, error)
+	// Milestones lists a repository's milestones, open and closed, with the
+	// issues on each. It returns github.ErrNotFound when the repository is
+	// gone or can't be seen.
+	Milestones(ctx context.Context, installationID int64, owner, repo string) ([]github.Milestone, error)
+	// Discussion reads one discussion through the installation. It returns
+	// github.ErrNotFound as Milestone does.
+	Discussion(ctx context.Context, installationID int64, owner, repo string, number int32) (*github.Discussion, error)
+	// DiscussionCategory lists the discussions in a repository's category,
+	// named by slug or name. It returns github.ErrNotFound as Milestones
+	// does.
+	DiscussionCategory(ctx context.Context, installationID int64, owner, repo, category string) (*github.DiscussionCategory, error)
+	// PublicRepositories returns which repositories are public, as
+	// lower-cased "org/repo".
+	PublicRepositories(ctx context.Context, installationID int64, repos []github.RepoRef) (map[string]bool, error)
 }
 
 // App adapts a github.App to GitHub.
@@ -99,12 +117,38 @@ func (a App) ThumbsUp(ctx context.Context, installationID int64, owner, repo str
 	return a.Client(installationID).ThumbsUp(ctx, owner, repo, number)
 }
 
+// Milestone implements GitHub.
+func (a App) Milestone(ctx context.Context, installationID int64, owner, repo string, number int32) (*github.Milestone, error) {
+	return a.Client(installationID).Milestone(ctx, owner, repo, number)
+}
+
+// Milestones implements GitHub.
+func (a App) Milestones(ctx context.Context, installationID int64, owner, repo string) ([]github.Milestone, error) {
+	return a.Client(installationID).Milestones(ctx, owner, repo)
+}
+
+// Discussion implements GitHub.
+func (a App) Discussion(ctx context.Context, installationID int64, owner, repo string, number int32) (*github.Discussion, error) {
+	return a.Client(installationID).Discussion(ctx, owner, repo, number)
+}
+
+// DiscussionCategory implements GitHub.
+func (a App) DiscussionCategory(ctx context.Context, installationID int64, owner, repo, category string) (*github.DiscussionCategory, error) {
+	return a.Client(installationID).DiscussionCategory(ctx, owner, repo, category)
+}
+
+// PublicRepositories implements GitHub.
+func (a App) PublicRepositories(ctx context.Context, installationID int64, repos []github.RepoRef) (map[string]bool, error) {
+	return a.Client(installationID).PublicRepositories(ctx, repos)
+}
+
 // RateLimit implements GitHub.
 func (a App) RateLimit(installationID int64) *github.RateLimit {
 	return a.Client(installationID).RateLimit()
 }
 
-// Syncer writes posts from GitHub issues.
+// Syncer writes posts from GitHub issues, and releases and changelog
+// entries from milestones and discussions.
 type Syncer struct {
 	// Client writes to Milo.
 	Client client.Client
@@ -115,8 +159,10 @@ type Syncer struct {
 	Now func() time.Time
 
 	mu sync.Mutex
-	// locks serialise syncing each post, by name, between sweeps and
-	// webhook events.
+	// locks serialise syncing each post, release and changelog entry,
+	// between sweeps and webhook events. Posts are keyed by name; releases
+	// and changelog entries by name after a prefix, as a release can have
+	// a post's name.
 	locks map[string]*postLock
 }
 
@@ -586,6 +632,12 @@ func sameLabels(a, b map[string]string) bool {
 // that post: the API server refuses it, rather than create the post, when
 // the post is gone or another has its name (errGone).
 func (s *Syncer) applyLabels(ctx context.Context, name string, labels map[string]string, uid types.UID) (*unstructured.Unstructured, error) {
+	return s.applyLabelsTo(ctx, "Post", name, labels, uid)
+}
+
+// applyLabelsTo is applyLabels for an object of any feedback kind that
+// feedback-sync writes: Post, Release or ChangelogEntry.
+func (s *Syncer) applyLabelsTo(ctx context.Context, kind, name string, labels map[string]string, uid types.UID) (*unstructured.Unstructured, error) {
 	l := make(map[string]any, len(labels))
 	for k, v := range labels {
 		l[k] = v
@@ -596,15 +648,15 @@ func (s *Syncer) applyLabels(ctx context.Context, name string, labels map[string
 	}
 	u := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": v1.SchemeGroupVersion.String(),
-		"kind":       "Post",
+		"kind":       kind,
 		"metadata":   meta,
 	}}
 	err := s.Client.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldManager), client.ForceOwnership)
 	if uid != "" && uidRefused(err) {
-		return nil, fmt.Errorf("applying labels to post %s: %w: %w", name, errGone, err)
+		return nil, fmt.Errorf("applying labels to %s %s: %w: %w", kindName(kind), name, errGone, err)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("applying labels to post %s: %w", name, err)
+		return nil, fmt.Errorf("applying labels to %s %s: %w", kindName(kind), name, err)
 	}
 	return u, nil
 }

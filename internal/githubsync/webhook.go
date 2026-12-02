@@ -33,7 +33,8 @@ const DefaultStatusInterval = time.Minute
 type Outcome string
 
 const (
-	// OutcomeSynced means the event's issue was re-read and its post synced.
+	// OutcomeSynced means the event's item was re-read and its post,
+	// release or changelog entry synced.
 	OutcomeSynced Outcome = "synced"
 	// OutcomeSweep means a sweep of the event's source was asked for.
 	OutcomeSweep Outcome = "sweep"
@@ -72,13 +73,35 @@ func (h *WebhookHandler) Handle(ctx context.Context, ev *ghwebhook.Event) (Outco
 	switch ev.Kind {
 	case ghwebhook.KindIssue:
 		if src, err = h.source(ctx, ev.Org); src != nil {
-			outcome, err = h.syncIssue(ctx, src, ev.Repo, ev.Number)
+			var res Result
+			outcome, res, err = h.syncIssue(ctx, src, ev.Repo, ev.Number)
+			if err == nil && releaseMayChange(ev, res) {
+				err = h.syncRelease(ctx, src, ev.Repo, ev.Milestone)
+			}
 		}
 	case ghwebhook.KindProjectItem:
 		var ref *github.IssueRef
 		if ref, err = h.findIssue(ctx, ev); ref != nil {
 			if src, err = h.source(ctx, ref.Org); src != nil {
-				outcome, err = h.syncIssue(ctx, src, ref.Repo, ref.Number)
+				outcome, _, err = h.syncIssue(ctx, src, ref.Repo, ref.Number)
+			}
+		}
+	case ghwebhook.KindMilestone:
+		if src, err = h.source(ctx, ev.Org); src != nil {
+			outcome = OutcomeIgnored
+			if milestonesRepo(src, ev.Repo) {
+				if err = h.syncRelease(ctx, src, ev.Repo, ev.Number); err == nil {
+					outcome = OutcomeSynced
+				}
+			}
+		}
+	case ghwebhook.KindDiscussion:
+		if src, err = h.source(ctx, ev.Org); src != nil {
+			outcome = OutcomeIgnored
+			if cl := src.Spec.GitHub.Changelog; cl != nil && strings.EqualFold(cl.Repository, ev.Repo) {
+				if err = h.syncChangelogEntry(ctx, src, ev.Number); err == nil {
+					outcome = OutcomeSynced
+				}
 			}
 		}
 	case ghwebhook.KindRepository:
@@ -91,7 +114,6 @@ func (h *WebhookHandler) Handle(ctx context.Context, ev *ghwebhook.Event) (Outco
 			}
 		}
 	default:
-		// Discussions become changelog entries, which aren't synced yet.
 		src, err = h.source(ctx, ev.Org)
 		outcome = OutcomeIgnored
 	}
@@ -115,8 +137,54 @@ func changesIssues(ev *ghwebhook.Event) bool {
 	case "label":
 		return ev.Action == "edited" || ev.Action == "deleted"
 	}
-	// Milestones become releases, which aren't synced yet.
 	return false
+}
+
+// releaseMayChange reports whether an issues event can change which posts
+// its milestone's release has: the issue was added to or removed from the
+// milestone, or its post was created or deleted.
+func releaseMayChange(ev *ghwebhook.Event, res Result) bool {
+	if ev.Milestone <= 0 || ev.Name != "issues" {
+		return false
+	}
+	return ev.Action == "milestoned" || ev.Action == "demilestoned" ||
+		res == Created || res == Deleted || res == Moved
+}
+
+// milestonesRepo reports whether repo is the source's milestones repository.
+func milestonesRepo(src *v1.FeedbackSource, repo string) bool {
+	ms := src.Spec.GitHub.Milestones
+	return ms != nil && strings.EqualFold(ms.Repository, repo)
+}
+
+// syncRelease syncs the release for a milestone, if repo is the source's
+// milestones repository.
+func (h *WebhookHandler) syncRelease(ctx context.Context, src *v1.FeedbackSource, repo string, number int32) error {
+	if !milestonesRepo(src, repo) {
+		return nil
+	}
+	res, err := h.Syncer.SyncRelease(ctx, src, number)
+	if err != nil {
+		syncedReleases.WithLabelValues(src.Name, "failed").Inc()
+		return err
+	}
+	syncedReleases.WithLabelValues(src.Name, string(res)).Inc()
+	logf.FromContext(ctx).V(1).Info("Synced a milestone from a webhook", "source", src.Name, "repo", repo, "number", number, "result", res)
+	return nil
+}
+
+// syncChangelogEntry syncs the changelog entry for a discussion in the
+// source's changelog repository. A discussion in another category is read
+// too: it may just have been moved into the changelog one.
+func (h *WebhookHandler) syncChangelogEntry(ctx context.Context, src *v1.FeedbackSource, number int32) error {
+	res, err := h.Syncer.SyncChangelogEntry(ctx, src, number)
+	if err != nil {
+		syncedChangelogEntries.WithLabelValues(src.Name, "failed").Inc()
+		return err
+	}
+	syncedChangelogEntries.WithLabelValues(src.Name, string(res)).Inc()
+	logf.FromContext(ctx).V(1).Info("Synced a discussion from a webhook", "source", src.Name, "number", number, "result", res)
+	return nil
 }
 
 // source returns the FeedbackSource for org, or nil when there is none.
@@ -142,25 +210,25 @@ func (h *WebhookHandler) source(ctx context.Context, org string) (*v1.FeedbackSo
 // syncIssue syncs one issue, unless the source can't include it and it has
 // no post, which saves a GitHub read for every event in a repository the
 // source leaves out.
-func (h *WebhookHandler) syncIssue(ctx context.Context, src *v1.FeedbackSource, repo string, number int32) (Outcome, error) {
+func (h *WebhookHandler) syncIssue(ctx context.Context, src *v1.FeedbackSource, repo string, number int32) (Outcome, Result, error) {
 	if !repositorySelected(src.Spec.GitHub.Repositories, repo) {
 		var post v1.Post
 		err := h.Syncer.reader().Get(ctx, client.ObjectKey{Name: v1.PostName(src.Spec.GitHub.Org, repo, number)}, &post)
 		if apierrors.IsNotFound(err) {
-			return OutcomeIgnored, nil
+			return OutcomeIgnored, Skipped, nil
 		}
 		if err != nil {
-			return "", fmt.Errorf("reading the post for %s/%s#%d: %w", src.Spec.GitHub.Org, repo, number, err)
+			return "", "", fmt.Errorf("reading the post for %s/%s#%d: %w", src.Spec.GitHub.Org, repo, number, err)
 		}
 	}
 	res, err := h.Syncer.SyncIssue(ctx, src, repo, number)
 	if err != nil {
 		syncedPosts.WithLabelValues(src.Name, "failed").Inc()
-		return "", err
+		return "", "", err
 	}
 	syncedPosts.WithLabelValues(src.Name, string(res)).Inc()
 	logf.FromContext(ctx).V(1).Info("Synced an issue from a webhook", "source", src.Name, "repo", repo, "number", number, "result", res)
-	return OutcomeSynced, nil
+	return OutcomeSynced, res, nil
 }
 
 // findIssue finds the issue a project item event is about. The project's
