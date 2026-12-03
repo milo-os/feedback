@@ -116,6 +116,11 @@ type fakeGitHub struct {
 	thumbsUpReads []string
 	// projectReads are the IDs ProjectItems was asked for, per call.
 	projectReads [][]string
+	// repoMoves are repositories GitHub answers for from another name, as
+	// when one was renamed, keyed "org/repo" in lower case.
+	repoMoves map[string]github.RepositoryRef
+	// repoReads are the repositories Repositories was asked for, per call.
+	repoReads [][]string
 }
 
 func newFakeGitHub() *fakeGitHub {
@@ -280,9 +285,42 @@ func (f *fakeGitHub) IssueSummaries(_ context.Context, installationID int64, ref
 		}
 		out[i] = &github.IssueSummary{
 			ID: is.ID, Ref: github.IssueRef{Org: is.Org, Repo: is.Repo, Number: is.Number},
-			State: is.State, UpdatedAt: is.UpdatedAt, ThumbsUp: len(f.reactions[key(is.Org, is.Repo, is.Number)]),
+			State: is.State, UpdatedAt: is.UpdatedAt, Visibility: is.Visibility,
+			Labels: slices.Clone(is.Labels[:min(len(is.Labels), 25)]), LabelCount: len(is.Labels),
+			ThumbsUp: len(f.reactions[key(is.Org, is.Repo, is.Number)]),
 		}
 	}
+	return out, nil
+}
+
+// Repositories answers for a repository the fake has an issue in, with the
+// visibility of its issues, or from where repoMoves says it went.
+func (f *fakeGitHub) Repositories(_ context.Context, installationID int64, refs []github.RepositoryRef) ([]*github.Repository, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if installationID == 0 {
+		return nil, fmt.Errorf("no installation")
+	}
+	var read []string
+	out := make([]*github.Repository, len(refs))
+	for i, r := range refs {
+		k := strings.ToLower(r.Org + "/" + r.Repo)
+		read = append(read, k)
+		if err := f.fail[k]; err != nil {
+			return nil, err
+		}
+		at := r
+		if to, ok := f.repoMoves[k]; ok {
+			at = to
+		}
+		for _, is := range f.issues {
+			if strings.EqualFold(is.Org, at.Org) && strings.EqualFold(is.Repo, at.Repo) {
+				out[i] = &github.Repository{Ref: github.RepositoryRef{Org: is.Org, Repo: is.Repo}, Visibility: is.Visibility}
+				break
+			}
+		}
+	}
+	f.repoReads = append(f.repoReads, read)
 	return out, nil
 }
 

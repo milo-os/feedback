@@ -22,7 +22,9 @@ import (
 //
 //   - re-syncs the post through SyncIssue when the summary says it's out of
 //     date: the issue was updated after the post's last sync, closed,
-//     transferred, or not returned at all;
+//     transferred, or not returned at all, its repository is no longer
+//     public or was renamed, or its labels differ from the post's (a label
+//     renamed or removed doesn't move the issue's update time);
 //   - reads who reacted 👍 and applies it to the post, only when the count
 //     differs from the post's status.votes.github;
 //   - for posts planned or picked up, reads the issue's project Status and
@@ -68,8 +70,9 @@ func (r *SourceReconciler) SweepReactions(ctx context.Context, src *v1.FeedbackS
 	var reacted, planned []int
 	for i, p := range posts {
 		s := sums[i]
-		if s == nil || !sameIssue(s.Ref, refs[i]) || s.State != "open" ||
-			s.UpdatedAt.UTC().Truncate(time.Second).After(p.Status.GitHub.UpdatedAt.Time) {
+		if s == nil || !sameIssue(s.Ref, refs[i]) || s.State != "open" || s.Visibility != "public" ||
+			s.UpdatedAt.UTC().Truncate(time.Second).After(p.Status.GitHub.UpdatedAt.Time) ||
+			labelsChanged(s, p.Status.Labels) {
 			resync[i] = true
 			if s == nil || !sameIssue(s.Ref, refs[i]) {
 				// SyncIssue finds out whether it's gone or moved.
@@ -140,6 +143,18 @@ func (r *SourceReconciler) SweepReactions(ctx context.Context, src *v1.FeedbackS
 		return len(posts), &ItemsFailedError{Err: errors.Join(itemErrs...)}
 	}
 	return len(posts), nil
+}
+
+// labelsChanged reports whether an issue's labels differ from those its
+// post has, as when a label was renamed or removed: neither moves the
+// issue's update time. A post keeps at most the first 100 labels, and a
+// summary has the first few, so it checks the count and that each label it
+// has is on the post.
+func labelsChanged(s *github.IssueSummary, have []string) bool {
+	if min(s.LabelCount, 100) != len(have) {
+		return true
+	}
+	return slices.ContainsFunc(s.Labels, func(l string) bool { return !containsFold(have, l) })
 }
 
 func sameIssue(a, b github.IssueRef) bool {

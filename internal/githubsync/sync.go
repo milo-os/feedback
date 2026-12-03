@@ -60,6 +60,10 @@ type GitHub interface {
 	// ThumbsUp reads an issue's 👍 reactions through the installation. It
 	// returns github.ErrNotFound as Issue does.
 	ThumbsUp(ctx context.Context, installationID int64, owner, repo string, number int32) (*github.Reactions, error)
+	// Repositories reads the name and visibility of repositories through
+	// the installation, in the order of refs. A repository GitHub didn't
+	// return is nil.
+	Repositories(ctx context.Context, installationID int64, refs []github.RepositoryRef) ([]*github.Repository, error)
 }
 
 // App adapts a github.App to GitHub.
@@ -97,6 +101,11 @@ func (a App) IssueSummaries(ctx context.Context, installationID int64, refs []gi
 // ThumbsUp implements GitHub.
 func (a App) ThumbsUp(ctx context.Context, installationID int64, owner, repo string, number int32) (*github.Reactions, error) {
 	return a.Client(installationID).ThumbsUp(ctx, owner, repo, number)
+}
+
+// Repositories implements GitHub.
+func (a App) Repositories(ctx context.Context, installationID int64, refs []github.RepositoryRef) ([]*github.Repository, error) {
+	return a.Client(installationID).Repositories(ctx, refs)
 }
 
 // RateLimit implements GitHub.

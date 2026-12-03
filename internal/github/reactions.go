@@ -19,9 +19,20 @@ type IssueSummary struct {
 	Ref       IssueRef
 	State     string
 	UpdatedAt time.Time
+	// Visibility is the repository's: "public", "private" or "internal".
+	Visibility string
+	// Labels are the issue's first summaryLabels labels, and LabelCount
+	// how many it has.
+	Labels     []string
+	LabelCount int
 	// ThumbsUp is how many 👍 reactions the issue has.
 	ThumbsUp int
 }
+
+// summaryLabels is how many labels IssueSummaries reads per issue. More
+// would make each query cost more: GitHub charges for every label it could
+// return.
+const summaryLabels = 25
 
 // summaryBatch is how many issues IssueSummaries reads per query.
 const summaryBatch = 100
@@ -55,7 +66,8 @@ func (c *Client) issueSummaries(ctx context.Context, refs []IssueRef) ([]*IssueS
 	q := "query(" + strings.TrimSuffix(params.String(), ", ") + ") {\n" + fields.String() + `}
 fragment summary on Issue {
   id number state updatedAt
-  repository { name owner { login } }
+  repository { name visibility owner { login } }
+  labels(first: ` + strconv.Itoa(summaryLabels) + `) { totalCount nodes { name } }
   reactions(content: THUMBS_UP) { totalCount }
 }`
 	var resp map[string]*struct {
@@ -65,11 +77,18 @@ fragment summary on Issue {
 			State      string    `json:"state"`
 			UpdatedAt  time.Time `json:"updatedAt"`
 			Repository struct {
-				Name  string `json:"name"`
-				Owner struct {
+				Name       string `json:"name"`
+				Visibility string `json:"visibility"`
+				Owner      struct {
 					Login string `json:"login"`
 				} `json:"owner"`
 			} `json:"repository"`
+			Labels struct {
+				TotalCount int `json:"totalCount"`
+				Nodes      []struct {
+					Name string `json:"name"`
+				} `json:"nodes"`
+			} `json:"labels"`
 			Reactions struct {
 				TotalCount int `json:"totalCount"`
 			} `json:"reactions"`
@@ -91,12 +110,77 @@ fragment summary on Issue {
 			continue
 		}
 		is := r.Issue
-		out[i] = &IssueSummary{
-			ID:        is.ID,
-			Ref:       IssueRef{Org: is.Repository.Owner.Login, Repo: is.Repository.Name, Number: is.Number},
-			State:     strings.ToLower(is.State),
-			UpdatedAt: is.UpdatedAt,
-			ThumbsUp:  is.Reactions.TotalCount,
+		sum := &IssueSummary{
+			ID:         is.ID,
+			Ref:        IssueRef{Org: is.Repository.Owner.Login, Repo: is.Repository.Name, Number: is.Number},
+			State:      strings.ToLower(is.State),
+			UpdatedAt:  is.UpdatedAt,
+			Visibility: strings.ToLower(is.Repository.Visibility),
+			LabelCount: is.Labels.TotalCount,
+			ThumbsUp:   is.Reactions.TotalCount,
+		}
+		for _, l := range is.Labels.Nodes {
+			sum.Labels = append(sum.Labels, l.Name)
+		}
+		out[i] = sum
+	}
+	return out, nil
+}
+
+// RepositoryRef names a repository.
+type RepositoryRef struct {
+	Org  string
+	Repo string
+}
+
+// Repository is what Repositories reads about a repository.
+type Repository struct {
+	// Ref is where GitHub answered from: another name than asked for when
+	// the repository was renamed or transferred and GitHub followed it.
+	Ref RepositoryRef
+	// Visibility is "public", "private" or "internal".
+	Visibility string
+}
+
+// Repositories reads the name and visibility of repositories, 100 per
+// query, in the order of refs. A repository GitHub didn't return (it's
+// gone, can't be seen, or GitHub refused it) is nil.
+func (c *Client) Repositories(ctx context.Context, refs []RepositoryRef) ([]*Repository, error) {
+	out := make([]*Repository, len(refs))
+	for start := 0; start < len(refs); start += summaryBatch {
+		batch := refs[start:min(start+summaryBatch, len(refs))]
+		var params, fields strings.Builder
+		vars := make(map[string]any, 2*len(batch))
+		for i, r := range batch {
+			n := strconv.Itoa(i)
+			fmt.Fprintf(&params, "$o%s: String!, $r%s: String!, ", n, n)
+			fmt.Fprintf(&fields, "  r%s: repository(owner: $o%s, name: $r%s) { name visibility owner { login } }\n", n, n, n)
+			vars["o"+n], vars["r"+n] = r.Org, r.Repo
+		}
+		q := "query(" + strings.TrimSuffix(params.String(), ", ") + ") {\n" + fields.String() + "}"
+		var resp map[string]*struct {
+			Name       string `json:"name"`
+			Visibility string `json:"visibility"`
+			Owner      struct {
+				Login string `json:"login"`
+			} `json:"owner"`
+		}
+		err := c.query(ctx, q, vars, &resp)
+		if errs, ok := errors.AsType[Errors](err); ok && errs.aboutAliases("r") {
+			err = nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("reading repositories: %w", err)
+		}
+		for i := range batch {
+			r := resp["r"+strconv.Itoa(i)]
+			if r == nil || r.Name == "" {
+				continue
+			}
+			out[start+i] = &Repository{
+				Ref:        RepositoryRef{Org: r.Owner.Login, Repo: r.Name},
+				Visibility: strings.ToLower(r.Visibility),
+			}
 		}
 	}
 	return out, nil
