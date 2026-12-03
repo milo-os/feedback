@@ -10,9 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -464,6 +466,63 @@ func TestReleaseWritesPinned(t *testing.T) {
 			t.Errorf("the recreated release has the status of %s", got.Status.GitHub.URL)
 		}
 	})
+}
+
+// TestReleaseKeepsItsCoverImage: feedback-sync doesn't sync coverImage. A
+// release whose cover image another writer set is unchanged across sweeps,
+// and a sync that does change it neither clears nor takes over the image.
+func TestReleaseKeepsItsCoverImage(t *testing.T) {
+	ctx := context.Background()
+	c := milo(t)
+	gh := newFakeGitHub()
+	src := mirrorSource(t, c)
+	r := &SourceReconciler{Client: c, Syncer: newSyncer(c, gh)}
+	m := testMilestone(src, 1)
+	gh.putMilestone(m)
+	name := v1.ReleaseName(src.Spec.GitHub.Org, "roadmap", 1)
+	res, err := r.Syncer.SyncRelease(ctx, src, 1)
+	wantResult(t, "SyncRelease", res, err, Created)
+
+	u := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": v1.SchemeGroupVersion.String(),
+		"kind":       "Release",
+		"metadata":   map[string]any{"name": name},
+		"status":     map[string]any{"coverImage": "hedy"},
+	}}
+	if err := c.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner("datum-website")); err != nil {
+		t.Fatal(err)
+	}
+	rv := getRelease(t, c, name).ResourceVersion
+
+	before := testutil.ToFloat64(syncedReleases.WithLabelValues(src.Name, string(Unchanged)))
+	for range 2 {
+		if n, err := r.SweepReleases(ctx, src); err != nil || n != 1 {
+			t.Fatalf("SweepReleases() = %d, %v", n, err)
+		}
+	}
+	if got := testutil.ToFloat64(syncedReleases.WithLabelValues(src.Name, string(Unchanged))) - before; got != 2 {
+		t.Errorf("unchanged releases = %v, want 2", got)
+	}
+	res, err = r.Syncer.SyncRelease(ctx, src, 1)
+	wantResult(t, "SyncRelease with a cover image", res, err, Unchanged)
+	if got := getRelease(t, c, name); got.ResourceVersion != rv {
+		t.Errorf("the release was written: resourceVersion %s, was %s", got.ResourceVersion, rv)
+	}
+
+	// A real change keeps the cover image, and leaves it to its writer.
+	m.State, m.UpdatedAt = "closed", m.UpdatedAt.Add(time.Hour)
+	gh.putMilestone(m)
+	res, err = r.Syncer.SyncRelease(ctx, src, 1)
+	wantResult(t, "SyncRelease closed", res, err, Updated)
+	got := getRelease(t, c, name)
+	if !got.Status.Shipped || got.Status.CoverImage != "hedy" {
+		t.Errorf("shipped = %v, coverImage = %q; want shipped with its cover image", got.Status.Shipped, got.Status.CoverImage)
+	}
+	for _, f := range got.ManagedFields {
+		if f.Manager == FieldManager && f.FieldsV1 != nil && strings.Contains(string(f.FieldsV1.Raw), "f:coverImage") {
+			t.Errorf("%s owns coverImage (%s)", FieldManager, f.Subresource)
+		}
+	}
 }
 
 func TestReleaseSweep(t *testing.T) {

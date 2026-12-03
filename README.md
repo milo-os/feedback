@@ -148,7 +148,9 @@ one per org: a sweep treats every post of its org as its own.
   description, which GitHub doesn't render, rendered from markdown without
   raw HTML and sanitised like post bodies; the posts of the milestone's
   issues that have posts; and `github` (URL, number, `updatedAt`).
-  `coverImage` isn't set: GitHub has nothing it could come from.
+  `coverImage` isn't synced, since GitHub has nothing it could come from:
+  feedback-sync neither compares, owns nor clears it, so another writer
+  can set it.
 - **Changelog entries.** Each discussion in the source's `changelog`
   repository and category (by slug or name) becomes a `ChangelogEntry`
   named `<org>.<repo>.<discussion number>`, with its title, `publishedAt`,

@@ -54,7 +54,8 @@ type ReleaseStatus struct {
 	// +optional
 	DescriptionHTML string `json:"descriptionHTML,omitempty"`
 	// CoverImage is a key into the website's static assets. feedback-sync
-	// doesn't set it: GitHub has nothing it could come from.
+	// doesn't set it, since GitHub has nothing it could come from, and
+	// leaves it to whoever does.
 	// +optional
 	CoverImage string `json:"coverImage,omitempty"`
 	// Posts are the names of posts on the milestone.

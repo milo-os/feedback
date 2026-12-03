@@ -42,8 +42,9 @@ type mirrorKind[T client.Object] struct {
 	lock string
 	// newObject returns an empty object to read into.
 	newObject func() T
-	// status is the synced status of an object, for comparing with what an
-	// item wants. Every field of it is synced.
+	// status is the synced part of an object's status, for comparing with
+	// what an item wants: every field feedback-sync applies, and none it
+	// leaves to other writers.
 	status func(T) any
 	// github is the object's status.github.
 	github func(T) *v1.GitHubLink
@@ -53,8 +54,14 @@ var releaseKind = mirrorKind[*v1.Release]{
 	kind:      "Release",
 	lock:      "release:",
 	newObject: func() *v1.Release { return &v1.Release{} },
-	status:    func(r *v1.Release) any { return r.Status },
-	github:    func(r *v1.Release) *v1.GitHubLink { return r.Status.GitHub },
+	status: func(r *v1.Release) any {
+		// coverImage isn't synced: another writer may set it, and
+		// feedback-sync's apply leaves it out, so never owns or clears it.
+		st := r.Status
+		st.CoverImage = ""
+		return st
+	},
+	github: func(r *v1.Release) *v1.GitHubLink { return r.Status.GitHub },
 }
 
 var changelogKind = mirrorKind[*v1.ChangelogEntry]{
