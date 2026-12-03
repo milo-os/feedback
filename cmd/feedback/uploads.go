@@ -114,30 +114,8 @@ func runUploads(ctx context.Context, o uploadsOptions) error {
 		log.Info("Serving metrics", "address", o.metricsAddr)
 	}
 	servers = append(servers, uploads.NewHTTPServer(o.addr, s.Handler()))
-	go func() {
-		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		for _, srv := range servers {
-			_ = srv.Shutdown(shutdown)
-		}
-	}()
 	log.Info("Serving uploads", "address", o.addr)
-	errs := make(chan error, len(servers))
-	for _, srv := range servers {
-		go func() { errs <- srv.ListenAndServe() }()
-	}
-	// The first server to stop, for a signal or an error, stops the rest.
-	err = <-errs
-	if !errors.Is(err, http.ErrServerClosed) {
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		for _, srv := range servers {
-			_ = srv.Shutdown(shutdown)
-		}
-		return err
-	}
-	return nil
+	return serve(ctx, servers)
 }
 
 // checkUserCap refuses a per-user cap that would let one user take every one

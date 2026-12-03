@@ -8,12 +8,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -26,6 +28,10 @@ import (
 // before and left out, so any other sync writer (vote counts, releases)
 // needs a manager of its own, and none may share one with the operator.
 const FieldManager = "feedback-sync"
+
+// ReactionsFieldManager is the field manager the 👍 sweep applies a post's
+// status.votes.github and githubReactions with.
+const ReactionsFieldManager = "feedback-sync-reactions"
 
 // GitHub is what Syncer reads from GitHub.
 type GitHub interface {
@@ -43,6 +49,36 @@ type GitHub interface {
 	RateLimit(installationID int64) *github.RateLimit
 	// InstallationID returns the app's installation on org.
 	InstallationID(ctx context.Context, org string) (int64, error)
+	// IssueByNodeID finds an issue by its GraphQL node ID through the
+	// installation. It returns github.ErrNotFound when there is no such
+	// issue or the installation can't see it.
+	IssueByNodeID(ctx context.Context, installationID int64, id string) (*github.IssueRef, error)
+	// IssueSummaries reads the state, update time and 👍 count of issues
+	// through the installation, in the order of refs. An issue GitHub
+	// didn't return is nil.
+	IssueSummaries(ctx context.Context, installationID int64, refs []github.IssueRef) ([]*github.IssueSummary, error)
+	// ThumbsUp reads an issue's 👍 reactions through the installation. It
+	// returns github.ErrNotFound as Issue does.
+	ThumbsUp(ctx context.Context, installationID int64, owner, repo string, number int32) (*github.Reactions, error)
+	// Milestone reads one milestone and the issues on it through the
+	// installation. It returns github.ErrNotFound when the milestone or
+	// its repository is gone or can't be seen.
+	Milestone(ctx context.Context, installationID int64, owner, repo string, number int32) (*github.Milestone, error)
+	// Milestones lists a repository's milestones, open and closed, with the
+	// issues on each. It returns github.ErrNotFound when the repository is
+	// gone or can't be seen.
+	Milestones(ctx context.Context, installationID int64, owner, repo string) ([]github.Milestone, error)
+	// Discussion reads one discussion through the installation. It returns
+	// github.ErrNotFound as Milestone does.
+	Discussion(ctx context.Context, installationID int64, owner, repo string, number int32) (*github.Discussion, error)
+	// DiscussionCategory lists the discussions in a repository's category,
+	// named by slug or name. It returns github.ErrNotFound as Milestones
+	// does.
+	DiscussionCategory(ctx context.Context, installationID int64, owner, repo, category string) (*github.DiscussionCategory, error)
+	// Repositories reads the name and visibility of repositories through
+	// the installation, in the order of refs. A repository GitHub didn't
+	// return is nil.
+	Repositories(ctx context.Context, installationID int64, refs []github.RepositoryRef) ([]*github.Repository, error)
 }
 
 // App adapts a github.App to GitHub.
@@ -67,12 +103,53 @@ func (a App) SearchIssues(ctx context.Context, installationID int64, query, stat
 	return a.Client(installationID).SearchIssues(ctx, query, statusField, now)
 }
 
+// IssueByNodeID implements GitHub.
+func (a App) IssueByNodeID(ctx context.Context, installationID int64, id string) (*github.IssueRef, error) {
+	return a.Client(installationID).IssueByNodeID(ctx, id)
+}
+
+// IssueSummaries implements GitHub.
+func (a App) IssueSummaries(ctx context.Context, installationID int64, refs []github.IssueRef) ([]*github.IssueSummary, error) {
+	return a.Client(installationID).IssueSummaries(ctx, refs)
+}
+
+// ThumbsUp implements GitHub.
+func (a App) ThumbsUp(ctx context.Context, installationID int64, owner, repo string, number int32) (*github.Reactions, error) {
+	return a.Client(installationID).ThumbsUp(ctx, owner, repo, number)
+}
+
+// Milestone implements GitHub.
+func (a App) Milestone(ctx context.Context, installationID int64, owner, repo string, number int32) (*github.Milestone, error) {
+	return a.Client(installationID).Milestone(ctx, owner, repo, number)
+}
+
+// Milestones implements GitHub.
+func (a App) Milestones(ctx context.Context, installationID int64, owner, repo string) ([]github.Milestone, error) {
+	return a.Client(installationID).Milestones(ctx, owner, repo)
+}
+
+// Discussion implements GitHub.
+func (a App) Discussion(ctx context.Context, installationID int64, owner, repo string, number int32) (*github.Discussion, error) {
+	return a.Client(installationID).Discussion(ctx, owner, repo, number)
+}
+
+// DiscussionCategory implements GitHub.
+func (a App) DiscussionCategory(ctx context.Context, installationID int64, owner, repo, category string) (*github.DiscussionCategory, error) {
+	return a.Client(installationID).DiscussionCategory(ctx, owner, repo, category)
+}
+
+// Repositories implements GitHub.
+func (a App) Repositories(ctx context.Context, installationID int64, refs []github.RepositoryRef) ([]*github.Repository, error) {
+	return a.Client(installationID).Repositories(ctx, refs)
+}
+
 // RateLimit implements GitHub.
 func (a App) RateLimit(installationID int64) *github.RateLimit {
 	return a.Client(installationID).RateLimit()
 }
 
-// Syncer writes posts from GitHub issues.
+// Syncer writes posts from GitHub issues, and releases and changelog
+// entries from milestones and discussions.
 type Syncer struct {
 	// Client writes to Milo.
 	Client client.Client
@@ -81,6 +158,42 @@ type Syncer struct {
 	GitHub GitHub
 	// Now defaults to time.Now.
 	Now func() time.Time
+
+	mu sync.Mutex
+	// locks serialise syncing each post, release and changelog entry,
+	// between sweeps and webhook events. Posts are keyed by name; releases
+	// and changelog entries by name after a prefix, as a release can have
+	// a post's name.
+	locks map[string]*postLock
+}
+
+type postLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lock locks syncing the post name and returns its unlock.
+func (s *Syncer) lock(name string) func() {
+	s.mu.Lock()
+	if s.locks == nil {
+		s.locks = map[string]*postLock{}
+	}
+	l := s.locks[name]
+	if l == nil {
+		l = &postLock{}
+		s.locks[name] = l
+	}
+	l.refs++
+	s.mu.Unlock()
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if l.refs--; l.refs == 0 {
+			delete(s.locks, name)
+		}
+	}
 }
 
 // Result says what syncing an issue did to its post.
@@ -136,7 +249,15 @@ func statusField(src *v1.FeedbackSource) string {
 // posts are left to that org's source. When the new location won't have a
 // post (a private or excluded repository, or an org no source includes it
 // from), the old post is deleted instead.
+//
+// Syncing a post is serialised with every other sync of it: see Sync.
 func (s *Syncer) SyncIssue(ctx context.Context, src *v1.FeedbackSource, repo string, number int32) (Result, error) {
+	defer s.lock(v1.PostName(src.Spec.GitHub.Org, repo, number))()
+	return s.syncIssue(ctx, src, repo, number)
+}
+
+// syncIssue is SyncIssue with the post's lock held.
+func (s *Syncer) syncIssue(ctx context.Context, src *v1.FeedbackSource, repo string, number int32) (Result, error) {
 	org := src.Spec.GitHub.Org
 	name := v1.PostName(org, repo, number)
 	is, err := s.GitHub.Issue(ctx, src.Spec.GitHub.InstallationID, org, repo, number, statusField(src))
@@ -150,7 +271,7 @@ func (s *Syncer) SyncIssue(ctx context.Context, src *v1.FeedbackSource, repo str
 		// GitHub answers for a transferred issue from its new location.
 		return s.syncMoved(ctx, src, name, is)
 	}
-	results, err := s.Sync(ctx, src, []*github.Issue{is})
+	results, err := s.sync(ctx, src, []*github.Issue{is}, true, name)
 	if err != nil {
 		return "", err
 	}
@@ -164,7 +285,7 @@ func (s *Syncer) syncMoved(ctx context.Context, src *v1.FeedbackSource, name str
 	target := v1.PostName(is.Org, is.Repo, is.Number)
 	var targetRes Result
 	if strings.EqualFold(is.Org, src.Spec.GitHub.Org) {
-		results, err := s.Sync(ctx, src, []*github.Issue{is})
+		results, err := s.sync(ctx, src, []*github.Issue{is}, true, name)
 		if err != nil {
 			return "", err
 		}
@@ -217,7 +338,28 @@ func kept(res Result) bool {
 // returned. The results are in the order of issues. An issue that fails to
 // sync has an empty result; the rest are still synced, and the errors are
 // returned joined.
+//
+// The issues may be older than what other syncs have since read, and
+// GitHub's search index lags behind changes: an issue whose repository was
+// just made private can still be returned as public. So they never create
+// a post. When the post doesn't exist, its issue is read again, as
+// SyncIssue does, and that read decides. And no update creates one: an
+// update applies only to the post it read, by UID, so a post the cache
+// still has after it was deleted isn't brought back, and one created again
+// under the same name isn't given the old one's status (see applyLabels and
+// applyStatusTo). Neither needs anything remembered, so both hold in a new
+// process.
+//
+// Each post's sync holds its lock, so another sync can't land between
+// these checks and the write.
 func (s *Syncer) Sync(ctx context.Context, src *v1.FeedbackSource, issues []*github.Issue) ([]Result, error) {
+	return s.sync(ctx, src, issues, false, "")
+}
+
+// sync syncs issues. fresh says they were just read directly from GitHub,
+// not from a search. The caller holds the lock of post locked, if any; sync
+// takes every other post's.
+func (s *Syncer) sync(ctx context.Context, src *v1.FeedbackSource, issues []*github.Issue, fresh bool, locked string) ([]Result, error) {
 	refused, err := s.readProjectItems(ctx, src, issues)
 	if refused == nil {
 		return nil, err
@@ -235,7 +377,7 @@ func (s *Syncer) Sync(ctx context.Context, src *v1.FeedbackSource, issues []*git
 			// Without its project items, the issue's status is unknown.
 			continue
 		}
-		res, err := s.syncOne(ctx, src, is)
+		res, err := s.syncLocked(ctx, src, is, fresh, locked)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -290,12 +432,26 @@ func (s *Syncer) readProjectItems(ctx context.Context, src *v1.FeedbackSource, i
 	return refused, nil
 }
 
-func (s *Syncer) syncOne(ctx context.Context, src *v1.FeedbackSource, is *github.Issue) (Result, error) {
+// syncLocked syncs one issue holding its post's lock, unless the caller
+// already holds it.
+func (s *Syncer) syncLocked(ctx context.Context, src *v1.FeedbackSource, is *github.Issue, fresh bool, locked string) (Result, error) {
+	if name := v1.PostName(is.Org, is.Repo, is.Number); name != locked {
+		defer s.lock(name)()
+	}
+	return s.syncOne(ctx, src, is, fresh)
+}
+
+func (s *Syncer) syncOne(ctx context.Context, src *v1.FeedbackSource, is *github.Issue, fresh bool) (Result, error) {
 	name := v1.PostName(is.Org, is.Repo, is.Number)
 	if !strings.EqualFold(is.Org, src.Spec.GitHub.Org) {
 		// Another org's source owns this issue's post.
 		return Skipped, nil
 	}
+	return s.write(ctx, src, is, name, fresh)
+}
+
+// write makes post name match is. fresh is as for sync.
+func (s *Syncer) write(ctx context.Context, src *v1.FeedbackSource, is *github.Issue, name string, fresh bool) (Result, error) {
 	var post v1.Post
 	err := s.reader().Get(ctx, client.ObjectKey{Name: name}, &post)
 	exists := err == nil
@@ -314,6 +470,12 @@ func (s *Syncer) syncOne(ctx context.Context, src *v1.FeedbackSource, is *github
 		}
 		return s.remove(ctx, name, why)
 	}
+	if !exists && !fresh {
+		// Only a current read creates a post: search may still return an
+		// issue that is no longer public.
+		logf.FromContext(ctx).V(1).Info("Reading a new post's issue before creating it", "post", name)
+		return s.syncIssue(ctx, src, is.Repo, is.Number)
+	}
 	want := Desired(&src.Spec, is)
 	if !exists {
 		return s.create(ctx, name, want)
@@ -322,18 +484,39 @@ func (s *Syncer) syncOne(ctx context.Context, src *v1.FeedbackSource, is *github
 		return "", fmt.Errorf("post %s is being deleted; it is created again on the next sync", name)
 	}
 
-	res := Unchanged
-	if !sameLabels(syncLabels(post.Labels), want.Labels) {
-		if _, err := s.applyLabels(ctx, name, want.Labels); err != nil {
-			return "", err
+	res, err := s.update(ctx, &post, want.Labels, want.Status, Updated)
+	if errors.Is(err, errGone) {
+		// The cache still had a post that has since been deleted.
+		if !fresh {
+			// An older read can't bring it back: a current one decides.
+			logf.FromContext(ctx).V(1).Info("Reading the issue of a post that is gone before creating it", "post", name)
+			return s.syncIssue(ctx, src, is.Repo, is.Number)
 		}
-		res = Updated
+		return s.create(ctx, name, want)
 	}
-	if !equality.Semantic.DeepEqual(fromPost(&post.Status), want.Status) {
-		if err := s.applyStatus(ctx, name, want.Status); err != nil {
+	return res, err
+}
+
+// update applies labels and status to post where they differ from them,
+// and reports changed if it applied either. It only ever writes to post
+// itself: if post is gone, or another post has its name, the error is
+// errGone and nothing is written.
+func (s *Syncer) update(ctx context.Context, post *v1.Post, labels map[string]string, st SyncedStatus, changed Result) (Result, error) {
+	res := Unchanged
+	rv := post.ResourceVersion
+	if !sameLabels(syncLabels(post.Labels), labels) {
+		got, err := s.applyLabels(ctx, post.Name, labels, post.UID)
+		if err != nil {
 			return "", err
 		}
-		res = Updated
+		rv = got.GetResourceVersion()
+		res = changed
+	}
+	if !equality.Semantic.DeepEqual(fromPost(&post.Status), st) {
+		if err := s.applyStatus(ctx, post.Name, st, post.UID, rv); err != nil {
+			return "", err
+		}
+		res = changed
 	}
 	return res, nil
 }
@@ -347,15 +530,15 @@ func olderThanPost(is *github.Issue, post *v1.Post) bool {
 }
 
 // create creates the post by applying its labels, which keeps every field
-// feedback-sync sets owned by its apply, then applies its status. The post
-// may already exist when the read said it didn't (a stale cache, or another
-// writer); it is Updated then.
+// feedback-sync sets owned by its apply, then applies its status to the
+// post the labels went to. The post may already exist when the read said it
+// didn't (a stale cache, or another writer); it is Updated then.
 func (s *Syncer) create(ctx context.Context, name string, want DesiredPost) (Result, error) {
-	got, err := s.applyLabels(ctx, name, want.Labels)
+	got, err := s.applyLabels(ctx, name, want.Labels, "")
 	if err != nil {
 		return "", err
 	}
-	if err := s.applyStatus(ctx, name, want.Status); err != nil {
+	if err := s.applyStatus(ctx, name, want.Status, got.GetUID(), got.GetResourceVersion()); err != nil {
 		return "", err
 	}
 	if _, synced, _ := unstructured.NestedMap(got.Object, "status", "github"); synced {
@@ -386,21 +569,14 @@ func (s *Syncer) markMoved(ctx context.Context, name, target string) (Result, er
 	st.State = v1.PostStateClosed
 	st.MergedInto = target
 
-	res := Unchanged
-	if !sameLabels(syncLabels(post.Labels), labels) {
-		if _, err := s.applyLabels(ctx, name, labels); err != nil {
-			return "", err
-		}
-		res = Moved
+	res, err := s.update(ctx, &post, labels, st, Moved)
+	if errors.Is(err, errGone) {
+		return Skipped, nil
 	}
-	if !equality.Semantic.DeepEqual(fromPost(&post.Status), st) {
-		if err := s.applyStatus(ctx, name, st); err != nil {
-			return "", err
-		}
+	if res == Moved {
 		logf.FromContext(ctx).Info("Marked a transferred issue's post as merged", "post", name, "into", target)
-		res = Moved
 	}
-	return res, nil
+	return res, err
 }
 
 // remove deletes a post that no longer matches, if there is one. The
@@ -451,25 +627,44 @@ func sameLabels(a, b map[string]string) bool {
 	return true
 }
 
-// applyLabels applies the post's labels, creating the post if there is none,
-// and returns the post as the API server has it after the apply.
-func (s *Syncer) applyLabels(ctx context.Context, name string, labels map[string]string) (*unstructured.Unstructured, error) {
+// applyLabels applies the labels feedback-sync owns to post name, and
+// returns the post as the API server has it after the apply. An apply
+// creates the post if it doesn't exist, so with uid it applies only to
+// that post: the API server refuses it, rather than create the post, when
+// the post is gone or another has its name (errGone).
+func (s *Syncer) applyLabels(ctx context.Context, name string, labels map[string]string, uid types.UID) (*unstructured.Unstructured, error) {
+	return s.applyLabelsTo(ctx, "Post", name, labels, uid)
+}
+
+// applyLabelsTo is applyLabels for an object of any feedback kind that
+// feedback-sync writes: Post, Release or ChangelogEntry.
+func (s *Syncer) applyLabelsTo(ctx context.Context, kind, name string, labels map[string]string, uid types.UID) (*unstructured.Unstructured, error) {
 	l := make(map[string]any, len(labels))
 	for k, v := range labels {
 		l[k] = v
 	}
+	meta := map[string]any{"name": name, "labels": l}
+	if uid != "" {
+		meta["uid"] = string(uid)
+	}
 	u := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": v1.SchemeGroupVersion.String(),
-		"kind":       "Post",
-		"metadata":   map[string]any{"name": name, "labels": l},
+		"kind":       kind,
+		"metadata":   meta,
 	}}
-	if err := s.Client.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldManager), client.ForceOwnership); err != nil {
-		return nil, fmt.Errorf("applying labels to post %s: %w", name, err)
+	err := s.Client.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldManager), client.ForceOwnership)
+	if uid != "" && uidRefused(err) {
+		return nil, fmt.Errorf("applying labels to %s %s: %w: %w", kindName(kind), name, errGone, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("applying labels to %s %s: %w", kindName(kind), name, err)
 	}
 	return u, nil
 }
 
-func (s *Syncer) applyStatus(ctx context.Context, name string, st SyncedStatus) error {
+// applyStatus applies st to post name, the one with uid and, when it was
+// read, resourceVersion rv (see applyStatusTo).
+func (s *Syncer) applyStatus(ctx context.Context, name string, st SyncedStatus, uid types.UID, rv string) error {
 	now := metav1.NewTime(s.now().UTC().Truncate(time.Second))
 	st.LastSyncedAt = &now
 	raw, err := json.Marshal(st)
@@ -486,7 +681,7 @@ func (s *Syncer) applyStatus(ctx context.Context, name string, st SyncedStatus) 
 		"metadata":   map[string]any{"name": name},
 		"status":     status,
 	}}
-	if err := s.Client.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldManager), client.ForceOwnership); err != nil {
+	if err := applyStatusTo(ctx, s.Client, u, uid, rv, FieldManager); err != nil {
 		return fmt.Errorf("applying status to post %s: %w", name, err)
 	}
 	return nil

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
+	"go.miloapis.com/feedback/internal/ghwebhook"
 	"go.miloapis.com/feedback/internal/github"
 	v1 "go.miloapis.com/feedback/pkg/apis/feedback/v1alpha1"
 )
@@ -57,6 +59,14 @@ func reconcileSource(t *testing.T, r *SourceReconciler, src *v1.FeedbackSource) 
 		t.Fatal(err)
 	}
 	return res, &got
+}
+
+// sweepNow reconciles the source with a full sweep due, as RequestSweep
+// asks for one. A plain reconcile right after a sweep has nothing due.
+func sweepNow(t *testing.T, r *SourceReconciler, src *v1.FeedbackSource) (ctrl.Result, *v1.FeedbackSource) {
+	t.Helper()
+	r.request(src.Name)
+	return reconcileSource(t, r, src)
 }
 
 func TestSweep(t *testing.T) {
@@ -133,7 +143,7 @@ func TestSweep(t *testing.T) {
 	// good reconcile stay.
 	gh.searchErr = errors.New("GitHub GraphQL: 502 Bad Gateway")
 	r.Retry = 45 * time.Second
-	res, got = reconcileSource(t, r, src)
+	res, got = sweepNow(t, r, src)
 	if res.RequeueAfter != 45*time.Second {
 		t.Errorf("RequeueAfter = %v, want the retry", res.RequeueAfter)
 	}
@@ -260,7 +270,7 @@ func TestSweepLeavesMergedPosts(t *testing.T) {
 	gh.mu.Lock()
 	gh.issues[old] = &gone
 	gh.mu.Unlock()
-	_, got = reconcileSource(t, r, src)
+	_, got = sweepNow(t, r, src)
 	wantGone(t, c, v1.PostName(moved.Org, moved.Repo, moved.Number))
 	wantGone(t, c, v1.PostName(is.Org, is.Repo, is.Number))
 	if ready := meta.FindStatusCondition(got.Status.Conditions, v1.FeedbackSourceConditionReady); ready == nil || ready.Status != metav1.ConditionTrue {
@@ -296,9 +306,10 @@ func TestSweepStatusStuck(t *testing.T) {
 			t.Fatalf("reconcile %d: RequeueAfter = %v; it would never run again", i, res.RequeueAfter)
 		}
 	}
-	// The last reconcile came after the next sweep was due, so it swept.
-	if gh.searches != 2*len(SearchQueries(&src.Spec.GitHub)) {
-		t.Errorf("searches = %d, want two sweeps' worth", gh.searches)
+	// The last reconcile came after the next sweep was due, so it swept:
+	// a full sweep, then an incremental one with a single search.
+	if gh.searches != len(SearchQueries(&src.Spec.GitHub))+1 {
+		t.Errorf("searches = %d, want a full and an incremental sweep's worth", gh.searches)
 	}
 }
 
@@ -435,6 +446,125 @@ func TestSweepWithRefusedSearchResults(t *testing.T) {
 	}
 }
 
+// TestSweepKeepsRemovals removes a post through a webhook
+// while a sweep that read its issue earlier is running. The sweep finishes
+// last and must not recreate the post from what it read, nor do later
+// sweeps while GitHub's search still returns the issue's old state.
+func TestSweepKeepsRemovals(t *testing.T) {
+	c := milo(t)
+	gh := newFakeGitHub()
+	src := sweepSource(t, c)
+	s := newSyncer(c, gh)
+	r := &SourceReconciler{Client: c, Syncer: s, Interval: 7 * time.Minute}
+	h := &WebhookHandler{Client: c, Syncer: s}
+	is := sweepIssue(t, src, "enhancements", 1)
+	gh.put(is)
+	name := v1.PostName(is.Org, is.Repo, is.Number)
+	syncIssue(t, s, src, is, Created)
+
+	public := *is
+	webhook := func() {
+		t.Helper()
+		ev := &ghwebhook.Event{Delivery: "privatized", Name: "issues", Action: "edited", Kind: ghwebhook.KindIssue,
+			Org: is.Org, Repo: is.Repo, Number: is.Number}
+		if out, err := h.Handle(context.Background(), ev); err != nil || out != OutcomeSynced {
+			t.Fatalf("webhook: %s, %v", out, err)
+		}
+	}
+	var once sync.Once
+	gh.afterSearch = func() {
+		// After the sweep's first search returned the issue: the repository
+		// is made private, search hasn't caught up, and the webhook event
+		// for it removes the post.
+		once.Do(func() {
+			private := *is
+			private.Visibility = "private"
+			gh.put(&private)
+			gh.mu.Lock()
+			gh.lagging = map[string]github.Issue{key(is.Org, is.Repo, is.Number): public}
+			gh.mu.Unlock()
+			webhook()
+			wantGone(t, c, name)
+		})
+	}
+	reconcileSource(t, r, src)
+	wantGone(t, c, name)
+
+	// Later sweeps still find the issue public in search.
+	sweepNow(t, r, src)
+	wantGone(t, c, name)
+
+	// Once the repository is public again, the next sweep brings it back.
+	gh.put(&public)
+	gh.mu.Lock()
+	gh.lagging = nil
+	gh.mu.Unlock()
+	sweepNow(t, r, src)
+	getPost(t, c, name)
+}
+
+// TestSweepInANewProcess: a new sync process, with nothing remembered,
+// gets search results that still show an issue public after its
+// repository was made private and its post removed. The post stays absent.
+func TestSweepInANewProcess(t *testing.T) {
+	c := milo(t)
+	gh := newFakeGitHub()
+	src := sweepSource(t, c)
+	is := sweepIssue(t, src, "enhancements", 1)
+	gh.put(is)
+	name := v1.PostName(is.Org, is.Repo, is.Number)
+	syncIssue(t, newSyncer(c, gh), src, is, Created)
+
+	public := *is
+	private := *is
+	private.Visibility = "private"
+	gh.put(&private)
+	gh.lagging = map[string]github.Issue{key(is.Org, is.Repo, is.Number): public}
+	syncIssue(t, newSyncer(c, gh), src, is, Deleted)
+
+	s := newSyncer(c, gh)
+	reads := gh.issueReads
+	res, err := s.Sync(context.Background(), src, []*github.Issue{&public})
+	if err != nil || res[0] != Skipped {
+		t.Fatalf("Sync() = %v, %v; want skipped", res, err)
+	}
+	wantGone(t, c, name)
+	if gh.issueReads != reads+1 {
+		t.Errorf("read the issue %d times, want once", gh.issueReads-reads)
+	}
+
+	reconcileSource(t, &SourceReconciler{Client: c, Syncer: newSyncer(c, gh), Interval: 7 * time.Minute}, src)
+	wantGone(t, c, name)
+}
+
+// TestSyncLocksEachPost holds a post's lock and checks a sync of it waits
+// for it, while a sync of another post doesn't.
+func TestSyncLocksEachPost(t *testing.T) {
+	s := &Syncer{}
+	unlock := s.lock("a")
+	other := make(chan struct{})
+	go func() { s.lock("b")(); close(other) }()
+	select {
+	case <-other:
+	case <-time.After(5 * time.Second):
+		t.Fatal("locking another post waited")
+	}
+	same := make(chan struct{})
+	go func() { s.lock("a")(); close(same) }()
+	select {
+	case <-same:
+		t.Fatal("locking the same post didn't wait")
+	case <-time.After(100 * time.Millisecond):
+	}
+	unlock()
+	<-same
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.locks) != 0 {
+		t.Errorf("%d locks left", len(s.locks))
+	}
+}
+
 func TestTruncate(t *testing.T) {
 	if got := truncate("héllo", 2); got != "h…" {
 		t.Errorf("truncate split a rune: %q", got)
@@ -491,6 +621,23 @@ func TestSourceReconcilerInAManager(t *testing.T) {
 	name := v1.PostName(is.Org, is.Repo, is.Number)
 	rv := getPost(t, c, name).ResourceVersion
 
+	// A webhook about the whole repository asks for a sweep now.
+	searches := func() int {
+		gh.mu.Lock()
+		defer gh.mu.Unlock()
+		return gh.searches
+	}
+	before := searches()
+	if err := r.RequestSweep(ctx, src.Name); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "a requested sweep", func() error {
+		if searches() == before {
+			return errors.New("not swept yet")
+		}
+		return nil
+	})
+
 	// A spec change sweeps again straight away. Nothing about the issue
 	// changed, so its post isn't written.
 	update := func(change func(*v1.FeedbackSource)) {
@@ -520,6 +667,25 @@ func TestSourceReconcilerInAManager(t *testing.T) {
 		t.Errorf("a second sweep of an unchanged issue wrote its post: %s -> %s", rv, got)
 	}
 
+	// A resync request runs a full sweep, once.
+	before = searches()
+	update(func(s *v1.FeedbackSource) {
+		s.Annotations = map[string]string{v1.AnnotationResyncRequestedAt: "2026-10-08T12:00:00Z"}
+	})
+	eventually(t, "a resync", func() error {
+		var got v1.FeedbackSource
+		if err := c.Get(ctx, types.NamespacedName{Name: src.Name}, &got); err != nil {
+			return err
+		}
+		if sw := got.Status.Sweeps; sw == nil || sw.ResyncRequestedAt != "2026-10-08T12:00:00Z" {
+			return errors.New("not resynced yet")
+		}
+		return nil
+	})
+	if searches() == before {
+		t.Error("the resync didn't search")
+	}
+
 	// The issue's repository is now excluded, so its post goes.
 	update(func(s *v1.FeedbackSource) { s.Spec.GitHub.Repositories.Exclude = []string{"enhancements"} })
 	eventually(t, "the excluded repository's post is deleted", func() error {
@@ -547,4 +713,95 @@ func eventually(t *testing.T, what string, check func() error) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// replaceSource deletes src and creates it again under the same name, and
+// returns the new one.
+func replaceSource(t *testing.T, c client.Client, src *v1.FeedbackSource) *v1.FeedbackSource {
+	t.Helper()
+	ctx := context.Background()
+	if err := c.Delete(ctx, src); err != nil {
+		t.Fatal(err)
+	}
+	again := &v1.FeedbackSource{ObjectMeta: metav1.ObjectMeta{Name: src.Name}, Spec: src.Spec}
+	if err := c.Create(ctx, again); err != nil {
+		t.Fatal(err)
+	}
+	if again.UID == src.UID {
+		t.Fatal("the source wasn't replaced")
+	}
+	return again
+}
+
+// TestSourceStatusPinned: a source deleted and created again
+// under the same name never gets the status of a sweep of the old one.
+func TestSourceStatusPinned(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("sweep", func(t *testing.T) {
+		c := milo(t)
+		gh := newFakeGitHub()
+		r := &SourceReconciler{Client: c, Syncer: newSyncer(c, gh)}
+		old := getSource(t, c, sweepSource(t, c).Name)
+		replaceSource(t, c, old)
+
+		st := statusOf(old)
+		st.LastReconcile = &v1.ReconcileStatus{CompletedAt: metav1.NewTime(time.Now().UTC().Truncate(time.Second)), PostsSynced: 3}
+		st.setReady(old, metav1.ConditionTrue, v1.FeedbackSourceReasonSynced, "3 posts synced")
+		if err := r.writeStatus(ctx, old, st); err != nil {
+			t.Fatalf("writeStatus(): %v", err)
+		}
+		if got := getSource(t, c, old.Name); got.Status.LastReconcile != nil || len(got.Status.Conditions) > 0 {
+			t.Errorf("the new source has the old one's status: %+v", got.Status)
+		}
+	})
+
+	// A sweep's status that couldn't be written isn't written to a source
+	// created under the same name since.
+	t.Run("unwritten", func(t *testing.T) {
+		c := milo(t)
+		wc, err := client.NewWithWatch(envCfg.Config, client.Options{Scheme: scheme})
+		if err != nil {
+			t.Fatal(err)
+		}
+		failNext := true
+		flaky := interceptor.NewClient(wc, interceptor.Funcs{
+			SubResourceApply: func(ctx context.Context, c client.Client, sub string, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+				if failNext {
+					failNext = false
+					return errors.New("the API server is unhappy")
+				}
+				return c.SubResource(sub).Apply(ctx, obj, opts...)
+			},
+		})
+		gh := newFakeGitHub()
+		src := sweepSource(t, c)
+		r := &SourceReconciler{Client: flaky, Syncer: newSyncer(c, gh), Interval: 7 * time.Minute, Retry: 45 * time.Second}
+		gh.put(sweepIssue(t, src, "enhancements", 1))
+		if _, got := reconcileSource(t, r, src); got.Status.LastReconcile != nil {
+			t.Fatal("the first status write didn't fail")
+		}
+
+		replaceSource(t, c, getSource(t, c, src.Name))
+		gh.put(sweepIssue(t, src, "enhancements", 2))
+		searches := gh.searches
+		_, got := reconcileSource(t, r, src)
+		if gh.searches == searches {
+			t.Error("the new source wasn't swept")
+		}
+		if lr := got.Status.LastReconcile; lr == nil || lr.PostsSynced != 2 {
+			t.Errorf("lastReconcile = %+v, want the new source's sweep", lr)
+		}
+	})
+
+	t.Run("webhook", func(t *testing.T) {
+		c := milo(t)
+		h, _ := newWebhookHandler(c, newFakeGitHub())
+		old := getSource(t, c, sweepSource(t, c).Name)
+		replaceSource(t, c, old)
+		h.markWebhook(ctx, old)
+		if got := getSource(t, c, old.Name); got.Status.LastWebhookAt != nil {
+			t.Errorf("the new source has the old one's lastWebhookAt %v", got.Status.LastWebhookAt)
+		}
+	})
 }

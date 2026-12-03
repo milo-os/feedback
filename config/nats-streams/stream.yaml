@@ -1,0 +1,22 @@
+apiVersion: jetstream.nats.io/v1beta2
+kind: Stream
+metadata:
+  name: feedback-github
+spec:
+  name: FEEDBACK_GITHUB
+  # feedback.github.<kind>.<org>.<repo>.<number>, one subject per item.
+  subjects:
+    - feedback.github.>
+  # feedback-sync is the only consumer; an acked event is gone.
+  retention: workqueue
+  storage: file
+  # Sweeps catch up on anything older.
+  maxAge: 24h
+  maxBytes: 1073741824
+  # Events name an item and nothing else.
+  maxMsgSize: 4096
+  discard: old
+  # Messages carry X-GitHub-Delivery as their ID, so GitHub's redeliveries
+  # within the window are dropped.
+  duplicateWindow: 1h
+  replicas: 1
