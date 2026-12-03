@@ -122,17 +122,24 @@ type fakeGitHub struct {
 	// listedMilestones are what Milestones returns for these keys instead
 	// of the milestone, as when a listing was read before a change.
 	listedMilestones map[string]github.Milestone
-	// privateRepos are "org/repo" keys of repositories that aren't public.
-	privateRepos map[string]bool
+	// repoVisibility is the visibility of repositories with no issues in
+	// the fake, by "org/repo" in lower case. DiscussionCategory treats a
+	// repository missing here as public.
+	repoVisibility map[string]string
 	// milestoneReads and discussionReads are the keys read directly.
 	milestoneReads, discussionReads []string
 	// listings counts Milestones and DiscussionCategory calls.
 	listings int
+	// repoMoves are repositories GitHub answers for from another name, as
+	// when one was renamed, keyed "org/repo" in lower case.
+	repoMoves map[string]github.RepositoryRef
+	// repoReads are the repositories Repositories was asked for, per call.
+	repoReads [][]string
 }
 
 func newFakeGitHub() *fakeGitHub {
 	return &fakeGitHub{issues: map[string]*github.Issue{}, projects: map[string][]github.ProjectItem{}, unindexed: map[string]bool{}, fail: map[string]error{}, reactions: map[string][]github.Reaction{},
-		milestones: map[string]*github.Milestone{}, discussions: map[string]*github.Discussion{}, listedMilestones: map[string]github.Milestone{}, privateRepos: map[string]bool{}}
+		milestones: map[string]*github.Milestone{}, discussions: map[string]*github.Discussion{}, listedMilestones: map[string]github.Milestone{}, repoVisibility: map[string]string{}}
 }
 
 func key(org, repo string, n int32) string {
@@ -293,9 +300,45 @@ func (f *fakeGitHub) IssueSummaries(_ context.Context, installationID int64, ref
 		}
 		out[i] = &github.IssueSummary{
 			ID: is.ID, Ref: github.IssueRef{Org: is.Org, Repo: is.Repo, Number: is.Number},
-			State: is.State, UpdatedAt: is.UpdatedAt, ThumbsUp: len(f.reactions[key(is.Org, is.Repo, is.Number)]),
+			State: is.State, UpdatedAt: is.UpdatedAt, Visibility: is.Visibility,
+			Labels: slices.Clone(is.Labels[:min(len(is.Labels), 25)]), LabelCount: len(is.Labels),
+			ThumbsUp: len(f.reactions[key(is.Org, is.Repo, is.Number)]),
 		}
 	}
+	return out, nil
+}
+
+// Repositories answers for a repository the fake has an issue in, with the
+// visibility of its issues, or from where repoMoves says it went.
+func (f *fakeGitHub) Repositories(_ context.Context, installationID int64, refs []github.RepositoryRef) ([]*github.Repository, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if installationID == 0 {
+		return nil, fmt.Errorf("no installation")
+	}
+	var read []string
+	out := make([]*github.Repository, len(refs))
+	for i, r := range refs {
+		k := strings.ToLower(r.Org + "/" + r.Repo)
+		read = append(read, k)
+		if err := f.fail[k]; err != nil {
+			return nil, err
+		}
+		at := r
+		if to, ok := f.repoMoves[k]; ok {
+			at = to
+		}
+		for _, is := range f.issues {
+			if strings.EqualFold(is.Org, at.Org) && strings.EqualFold(is.Repo, at.Repo) {
+				out[i] = &github.Repository{Ref: github.RepositoryRef{Org: is.Org, Repo: is.Repo}, Visibility: is.Visibility}
+				break
+			}
+		}
+		if v, ok := f.repoVisibility[strings.ToLower(at.Org+"/"+at.Repo)]; ok && out[i] == nil {
+			out[i] = &github.Repository{Ref: at, Visibility: v}
+		}
+	}
+	f.repoReads = append(f.repoReads, read)
 	return out, nil
 }
 

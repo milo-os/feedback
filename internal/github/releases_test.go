@@ -221,37 +221,3 @@ func TestDiscussionCategory(t *testing.T) {
 		t.Errorf("DiscussionCategory(announcements) = %+v, %v; want not found, without listing", cat, err)
 	}
 }
-
-func TestPublicRepositories(t *testing.T) {
-	f, app := newFake(t)
-	f.graphql = func(w http.ResponseWriter, q string, vars map[string]any) {
-		data := map[string]any{}
-		var errs []any
-		for i := 0; ; i++ {
-			name, ok := vars["n"+strconv.Itoa(i)].(string)
-			if !ok {
-				break
-			}
-			alias := "r" + strconv.Itoa(i)
-			switch strings.ToLower(name) {
-			case "enhancements":
-				data[alias] = map[string]any{"visibility": "PUBLIC"}
-			case "infra":
-				data[alias] = map[string]any{"visibility": "PRIVATE"}
-			default:
-				data[alias] = nil
-				errs = append(errs, map[string]any{"type": "NOT_FOUND", "path": []any{alias}, "message": "Could not resolve to a Repository"})
-			}
-		}
-		respond(w, map[string]any{"data": data, "errors": errs})
-	}
-	got, err := app.Client(7).PublicRepositories(context.Background(), []RepoRef{
-		{Org: "Datum-Cloud", Repo: "Enhancements"}, {Org: "datum-cloud", Repo: "infra"}, {Org: "datum-cloud", Repo: "gone"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 1 || !got["datum-cloud/enhancements"] {
-		t.Errorf("PublicRepositories() = %v, want only enhancements", got)
-	}
-}

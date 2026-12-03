@@ -268,6 +268,10 @@ spec:
                   postsSynced:
                     format: int32
                     type: integer
+                  startedAt:
+                    description: StartedAt is when the sweep started.
+                    format: date-time
+                    type: string
                 required:
                 - completedAt
                 type: object
@@ -312,6 +316,10 @@ spec:
                       postsSynced:
                         format: int32
                         type: integer
+                      startedAt:
+                        description: StartedAt is when the sweep started.
+                        format: date-time
+                        type: string
                     required:
                     - completedAt
                     type: object
@@ -325,6 +333,10 @@ spec:
                       postsSynced:
                         format: int32
                         type: integer
+                      startedAt:
+                        description: StartedAt is when the sweep started.
+                        format: date-time
+                        type: string
                     required:
                     - completedAt
                     type: object
@@ -334,13 +346,36 @@ spec:
                       feedback.miloapis.com/resync-requested-at annotation a full sweep
                       handled. A different value runs another.
                     type: string
+                  retry:
+                    description: |-
+                      Retry are issues search sweeps found but failed to sync, oldest
+                      first. Each incremental sweep reads them again directly and drops
+                      those that sync. A full sweep replaces the list with its own
+                      failures. When more than 100 fail, the oldest are dropped; the next
+                      full sweep finds them again.
+                    items:
+                      description: RetryIssue is an issue in the source's org a sweep
+                        failed to sync.
+                      properties:
+                        number:
+                          format: int32
+                          type: integer
+                        repository:
+                          type: string
+                      required:
+                      - number
+                      - repository
+                      type: object
+                    maxItems: 100
+                    type: array
+                    x-kubernetes-list-type: atomic
                   updatedSince:
                     description: |-
-                      UpdatedSince is when the last search sweep that synced everything it
-                      found started. The next incremental sweep searches for issues updated
-                      since then, less an overlap for clock skew and search lag. A sweep
-                      that failed to sync some issues leaves it alone, so they are found
-                      again.
+                      UpdatedSince is when the last search sweep to finish started. The
+                      next incremental sweep searches for issues updated since then, less
+                      an overlap for clock skew and search lag, and never from before the
+                      last full sweep started. Issues a sweep failed to sync are kept in
+                      retry instead of holding it back.
                     format: date-time
                     type: string
                 type: object

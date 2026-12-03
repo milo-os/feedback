@@ -75,9 +75,10 @@ type GitHub interface {
 	// named by slug or name. It returns github.ErrNotFound as Milestones
 	// does.
 	DiscussionCategory(ctx context.Context, installationID int64, owner, repo, category string) (*github.DiscussionCategory, error)
-	// PublicRepositories returns which repositories are public, as
-	// lower-cased "org/repo".
-	PublicRepositories(ctx context.Context, installationID int64, repos []github.RepoRef) (map[string]bool, error)
+	// Repositories reads the name and visibility of repositories through
+	// the installation, in the order of refs. A repository GitHub didn't
+	// return is nil.
+	Repositories(ctx context.Context, installationID int64, refs []github.RepositoryRef) ([]*github.Repository, error)
 }
 
 // App adapts a github.App to GitHub.
@@ -137,9 +138,9 @@ func (a App) DiscussionCategory(ctx context.Context, installationID int64, owner
 	return a.Client(installationID).DiscussionCategory(ctx, owner, repo, category)
 }
 
-// PublicRepositories implements GitHub.
-func (a App) PublicRepositories(ctx context.Context, installationID int64, repos []github.RepoRef) (map[string]bool, error) {
-	return a.Client(installationID).PublicRepositories(ctx, repos)
+// Repositories implements GitHub.
+func (a App) Repositories(ctx context.Context, installationID int64, refs []github.RepositoryRef) ([]*github.Repository, error) {
+	return a.Client(installationID).Repositories(ctx, refs)
 }
 
 // RateLimit implements GitHub.

@@ -162,13 +162,23 @@ type FeedbackSourceStatus struct {
 
 // SweepStatus records the sweeps feedback-sync runs over a source.
 type SweepStatus struct {
-	// UpdatedSince is when the last search sweep that synced everything it
-	// found started. The next incremental sweep searches for issues updated
-	// since then, less an overlap for clock skew and search lag. A sweep
-	// that failed to sync some issues leaves it alone, so they are found
-	// again.
+	// UpdatedSince is when the last search sweep to finish started. The
+	// next incremental sweep searches for issues updated since then, less
+	// an overlap for clock skew and search lag, and never from before the
+	// last full sweep started. Issues a sweep failed to sync are kept in
+	// retry instead of holding it back.
 	// +optional
 	UpdatedSince *metav1.Time `json:"updatedSince,omitempty"`
+
+	// Retry are issues search sweeps found but failed to sync, oldest
+	// first. Each incremental sweep reads them again directly and drops
+	// those that sync. A full sweep replaces the list with its own
+	// failures. When more than 100 fail, the oldest are dropped; the next
+	// full sweep finds them again.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=100
+	Retry []RetryIssue `json:"retry,omitempty"`
 
 	// LastFull is the last full sweep to finish: a search for every issue
 	// the source includes, and a re-read of each of the org's posts it
@@ -193,9 +203,18 @@ type SweepStatus struct {
 	ResyncRequestedAt string `json:"resyncRequestedAt,omitempty"`
 }
 
+// RetryIssue is an issue in the source's org a sweep failed to sync.
+type RetryIssue struct {
+	Repository string `json:"repository"`
+	Number     int32  `json:"number"`
+}
+
 // ReconcileStatus describes a completed reconcile.
 type ReconcileStatus struct {
-	CompletedAt metav1.Time `json:"completedAt"`
+	// StartedAt is when the sweep started.
+	// +optional
+	StartedAt   *metav1.Time `json:"startedAt,omitempty"`
+	CompletedAt metav1.Time  `json:"completedAt"`
 	// +optional
 	PostsSynced int32 `json:"postsSynced,omitempty"`
 }

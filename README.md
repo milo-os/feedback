@@ -92,8 +92,19 @@ one per org: a sweep treats every post of its org as its own.
     lag (`status.sweeps.updatedSince`). It searches the whole org, not just
     the source's issue types and labels, so an issue that lost its label is
     found and its post removed; issues that don't match and have no post
-    are skipped. A sweep that fails to sync some issues leaves
-    `updatedSince` where it was, so the next one finds them again.
+    are skipped. `updatedSince` always moves on to the sweep's start, and
+    never back before the last full sweep started. Issues a search sweep
+    failed to sync go on `status.sweeps.retry` (at most 100; the oldest
+    are dropped and counted in
+    `feedback_sync_retries_dropped_total{source}`, and the next full sweep
+    finds them), and the next incremental sweep reads each directly
+    through `SyncIssue` until it syncs. Last, it reads the name and
+    visibility of every repository the source's posts are in, 100 per
+    query: the posts of one made private or internal, renamed, transferred
+    or not returned are re-synced through `SyncIssue`, which removes or
+    moves them, since none of those changes moves an issue's update time.
+    If a repository GitHub didn't return had posts that were then removed,
+    a full sweep follows to find their issues wherever they went.
   - **Full**, every `--full-sweep-interval` (24 hours), when the source is
     created or its spec changes, when a webhook asks for one, and when the
     `feedback.miloapis.com/resync-requested-at` annotation gets a new
@@ -101,12 +112,16 @@ one per org: a sweep treats every post of its org as its own.
     for its labels, syncs every issue found, and re-reads each of the
     org's posts the searches didn't return before deleting any, since
     search lags and can miss issues. A full sweep also runs instead of an
-    incremental one until a search sweep has synced everything it found.
+    incremental one until a search sweep has finished, or when the last
+    one started more than `--full-sweep-interval` ago.
   - **👍**, every `--reactions-sweep-interval` (30 minutes), with a search
     sweep: it reads the state, update time and 👍 count of each open post's
-    issue, 100 per query. A post whose issue was updated since its last
-    sync, closed, transferred or not returned is re-synced through
-    `SyncIssue`. Reactor logins are read only when the count differs from
+    issue, with its repository's name and visibility and its labels, 100
+    per query. A post whose issue was updated since its last sync, closed,
+    transferred or not returned, whose repository isn't public any more,
+    or whose labels differ from the post's (a label renamed or removed
+    doesn't move the issue's update time) is re-synced through
+    `SyncIssue`. Closed posts' label changes wait for the full sweep. Reactor logins are read only when the count differs from
     the post's `status.votes.github`, and applied with `githubReactions` as
     `feedback-sync-reactions`. Posts planned or picked up (`planning`,
     `on-deck`, `in-progress`) have their project Status read too, since a
@@ -180,13 +195,17 @@ one per org: a sweep treats every post of its org as its own.
   on a full sweep, so posts created since are linked. Each release or entry
   the listing didn't return is read on its own before it is deleted. Their
   failures count as failed items of the search sweep, and a rate limit
-  stops it. `feedback_sync_releases_total{source,result}` and
+  stops it. They aren't added to `status.sweeps.retry` and don't hold back
+  `updatedSince`: every sweep lists all milestones and discussions again,
+  so whatever failed is read again then. `feedback_sync_releases_total{source,result}` and
   `feedback_sync_changelog_entries_total{source,result}` count them.
 - **Status.** Each source's `Ready` condition, `lastReconcile` (the last
   search sweep, full or incremental), `rateLimit` and `sweeps` are applied
   as `feedback-sync`. `feedback_sync_sweeps_total{source,kind,result}`
   counts sweeps by kind (`full`, `incremental`, `reactions`) and result
-  (`ok`, `items_failed`, `failed`, `rate_limited`). `lastWebhookAt` is applied
+  (`ok`, `items_failed`, `failed`, `rate_limited`), and
+  `feedback_sync_retries_dropped_total{source}` the failed issues dropped
+  from a full retry list. `lastWebhookAt` is applied
   as `feedback-sync-webhook`, at most once a minute, when a webhook for the
   source is handled.
 

@@ -3,11 +3,13 @@ package githubsync
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -155,30 +157,134 @@ func TestIncrementalSweep(t *testing.T) {
 		t.Errorf("Ready = %+v", ready)
 	}
 
-	// A new issue that fails to sync keeps the window where it was, so the
-	// next sweep finds it again.
+	// A new issue that fails to sync doesn't hold the window back: it is
+	// kept on the retry list and read directly by the next sweeps, until
+	// it syncs.
 	clk.add(10 * time.Minute)
 	failing := sweepIssue(t, src, "enhancements", 7)
-	failing.UpdatedAt = t0.Add(15 * time.Minute)
+	failing.UpdatedAt = t0.Add(12 * time.Minute)
 	gh.put(failing)
-	gh.fail[key(failing.Org, failing.Repo, failing.Number)] = errors.New("GitHub GraphQL: 502 Bad Gateway")
+	fk := key(failing.Org, failing.Repo, failing.Number)
+	gh.fail[fk] = errors.New("GitHub GraphQL: 502 Bad Gateway")
 	_, got = reconcileSource(t, r, src)
-	if !got.Status.Sweeps.UpdatedSince.Time.Equal(t0.Add(10 * time.Minute)) {
-		t.Errorf("updatedSince = %s after a failure, want it kept", got.Status.Sweeps.UpdatedSince)
+	wantRetry := []v1.RetryIssue{{Repository: "enhancements", Number: 7}}
+	if sw := got.Status.Sweeps; !sw.UpdatedSince.Time.Equal(t0.Add(20*time.Minute)) || !slices.Equal(sw.Retry, wantRetry) {
+		t.Errorf("sweeps after a failure = updatedSince %s, retry %v; want it moved on and %v", sw.UpdatedSince, sw.Retry, wantRetry)
 	}
 	if ready := meta.FindStatusCondition(got.Status.Conditions, v1.FeedbackSourceConditionReady); ready == nil || ready.Reason != v1.FeedbackSourceReasonSyncFailed {
 		t.Errorf("Ready = %+v, want SyncFailed", ready)
 	}
+
+	// Still failing: the next search starts from the last sweep, not from
+	// before the failure, and the issue stays on the list.
 	clk.add(10 * time.Minute)
-	delete(gh.fail, key(failing.Org, failing.Repo, failing.Number))
 	n = gh.queryCount()
 	_, got = reconcileSource(t, r, src)
-	if qs := gh.queriesSince(n); len(qs) != 1 || !strings.Contains(qs[0], "updated:>=2026-10-08T12:05:00+00:00") {
-		t.Errorf("queries after a failure = %q, want the same window start", qs)
+	if qs := gh.queriesSince(n); len(qs) != 1 || !strings.Contains(qs[0], "updated:>=2026-10-08T12:15:00+00:00") {
+		t.Errorf("queries after a failure = %q, want the window moved on", qs)
+	}
+	if sw := got.Status.Sweeps; !sw.UpdatedSince.Time.Equal(t0.Add(30*time.Minute)) || !slices.Equal(sw.Retry, wantRetry) {
+		t.Errorf("sweeps while failing = updatedSince %s, retry %v; want it moved on and %v", sw.UpdatedSince, sw.Retry, wantRetry)
+	}
+	wantGone(t, c, name(failing))
+
+	// Once GitHub answers, the retry reads the issue, which search no
+	// longer returns, creates its post and clears the list.
+	clk.add(10 * time.Minute)
+	delete(gh.fail, fk)
+	n = gh.queryCount()
+	_, got = reconcileSource(t, r, src)
+	if qs := gh.queriesSince(n); len(qs) != 1 || !strings.Contains(qs[0], "updated:>=2026-10-08T12:25:00+00:00") {
+		t.Errorf("queries = %q, want the window from the last sweep", qs)
 	}
 	getPost(t, c, name(failing))
-	if !got.Status.Sweeps.UpdatedSince.Time.Equal(t0.Add(30 * time.Minute)) {
-		t.Errorf("updatedSince = %s, want it moved on", got.Status.Sweeps.UpdatedSince)
+	if sw := got.Status.Sweeps; !sw.UpdatedSince.Time.Equal(t0.Add(40*time.Minute)) || sw.Retry != nil {
+		t.Errorf("sweeps after the retry = updatedSince %s, retry %v; want it moved on and none", sw.UpdatedSince, sw.Retry)
+	}
+	if ready := meta.FindStatusCondition(got.Status.Conditions, v1.FeedbackSourceConditionReady); ready == nil || ready.Status != metav1.ConditionTrue {
+		t.Errorf("Ready = %+v, want True", ready)
+	}
+}
+
+// TestRetryBounded: a retry list keeps each issue once, and at most
+// MaxRetries of them, dropping the oldest and counting what it dropped.
+func TestRetryBounded(t *testing.T) {
+	r := &SourceReconciler{}
+	var list []v1.RetryIssue
+	for i := range MaxRetries + 20 {
+		list = append(list, v1.RetryIssue{Repository: "enhancements", Number: int32(i + 1)})
+	}
+	list = append(list, v1.RetryIssue{Repository: "Enhancements", Number: 120})
+	before := testutil.ToFloat64(retriesDropped.WithLabelValues("bounded"))
+	got := r.boundRetries(context.Background(), "bounded", list)
+	if len(got) != MaxRetries || got[0].Number != 21 || got[len(got)-1].Number != 120 {
+		t.Errorf("boundRetries() = %d from #%d to #%d, want %d from #21 to #120", len(got), got[0].Number, got[len(got)-1].Number, MaxRetries)
+	}
+	if d := testutil.ToFloat64(retriesDropped.WithLabelValues("bounded")) - before; d != 20 {
+		t.Errorf("dropped metric moved by %v, want 20", d)
+	}
+	if got := r.boundRetries(context.Background(), "bounded", list[:3]); len(got) != 3 {
+		t.Errorf("boundRetries() of a short list = %v", got)
+	}
+}
+
+// TestRetryListLimit: a sweep with more failed issues than MaxRetries
+// keeps the newest MaxRetries, and the source's status still writes.
+func TestRetryListLimit(t *testing.T) {
+	c := milo(t)
+	gh := newFakeGitHub()
+	src := sweepSource(t, c)
+	s, clk := clockedSyncer(c, gh)
+	r := &SourceReconciler{Client: c, Syncer: s}
+	reconcileSource(t, r, src)
+	for i := range MaxRetries + 5 {
+		is := sweepIssue(t, src, "enhancements", int32(i+1))
+		is.UpdatedAt = clk.now()
+		gh.put(is)
+		gh.fail[key(is.Org, is.Repo, is.Number)] = errors.New("GitHub GraphQL: 502 Bad Gateway")
+	}
+	clk.add(10 * time.Minute)
+	_, got := reconcileSource(t, r, src)
+	retry := got.Status.Sweeps.Retry
+	if len(retry) != MaxRetries {
+		t.Fatalf("retry has %d issues, want %d", len(retry), MaxRetries)
+	}
+}
+
+// TestIncrementalSince: an incremental search never starts before the
+// last full sweep did, less the overlap.
+func TestIncrementalSince(t *testing.T) {
+	t0 := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
+	sw := &v1.SweepStatus{UpdatedSince: &metav1.Time{Time: t0}}
+	if got := incrementalSince(sw, 5*time.Minute); !got.Equal(t0.Add(-5 * time.Minute)) {
+		t.Errorf("incrementalSince() = %s, want the overlap before updatedSince", got)
+	}
+	sw.LastFull = &v1.ReconcileStatus{StartedAt: &metav1.Time{Time: t0.Add(time.Hour)}}
+	if got := incrementalSince(sw, 5*time.Minute); !got.Equal(t0.Add(55 * time.Minute)) {
+		t.Errorf("incrementalSince() = %s, want the overlap before the last full sweep started", got)
+	}
+}
+
+// TestStaleWindowFullSweep: when the last search sweep started more than
+// the full sweep interval ago, the next sweep is a full one.
+func TestStaleWindowFullSweep(t *testing.T) {
+	r := &SourceReconciler{}
+	now := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
+	src := testSource()
+	st := &sourceStatus{
+		LastReconcile: &v1.ReconcileStatus{CompletedAt: metav1.NewTime(now.Add(-time.Hour))},
+		Sweeps: &v1.SweepStatus{
+			UpdatedSince:  &metav1.Time{Time: now.Add(-25 * time.Hour)},
+			LastFull:      &v1.ReconcileStatus{CompletedAt: metav1.NewTime(now.Add(-time.Hour))},
+			LastReactions: &v1.ReconcileStatus{CompletedAt: metav1.NewTime(now.Add(-time.Minute))},
+		},
+	}
+	if p := r.plan(src, st, now); p.search != sweepFull {
+		t.Errorf("plan() = %+v, want a full sweep", p)
+	}
+	st.Sweeps.UpdatedSince = &metav1.Time{Time: now.Add(-time.Hour)}
+	if p := r.plan(src, st, now); p.search != sweepIncremental {
+		t.Errorf("plan() = %+v, want an incremental sweep", p)
 	}
 }
 

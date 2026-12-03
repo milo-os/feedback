@@ -178,24 +178,30 @@ func IssueRefs(bodyHTML string) []github.IssueRef {
 // publicIssueRefs are the IssueRefs of a body in public repositories only.
 // The app can see private repositories its installations include, and
 // GitHub links references to their issues too; nothing about private work
-// is stored.
+// is stored. A repository GitHub didn't return isn't public.
 func (s *Syncer) publicIssueRefs(ctx context.Context, src *v1.FeedbackSource, bodyHTML string) ([]github.IssueRef, error) {
 	refs := IssueRefs(bodyHTML)
 	if len(refs) == 0 {
 		return nil, nil
 	}
-	var repos []github.RepoRef
+	var repos []github.RepositoryRef
 	have := map[string]bool{}
 	for _, r := range refs {
 		k := strings.ToLower(r.Org + "/" + r.Repo)
 		if !have[k] {
 			have[k] = true
-			repos = append(repos, github.RepoRef{Org: r.Org, Repo: r.Repo})
+			repos = append(repos, github.RepositoryRef{Org: r.Org, Repo: r.Repo})
 		}
 	}
-	public, err := s.GitHub.PublicRepositories(ctx, src.Spec.GitHub.InstallationID, repos)
+	got, err := s.GitHub.Repositories(ctx, src.Spec.GitHub.InstallationID, repos)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reading the visibility of referenced repositories: %w", err)
+	}
+	public := map[string]bool{}
+	for i, r := range repos {
+		if i < len(got) && got[i] != nil && got[i].Visibility == "public" {
+			public[strings.ToLower(r.Org+"/"+r.Repo)] = true
+		}
 	}
 	return slices.DeleteFunc(refs, func(r github.IssueRef) bool {
 		return !public[strings.ToLower(r.Org+"/"+r.Repo)]

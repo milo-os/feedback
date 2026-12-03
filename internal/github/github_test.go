@@ -15,6 +15,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -710,7 +711,8 @@ func TestIssueSummaries(t *testing.T) {
 				}
 				data[alias] = map[string]any{"issue": map[string]any{
 					"id": fmt.Sprintf("I_%d", num), "number": num, "state": "OPEN", "updatedAt": "2026-10-01T10:00:00Z",
-					"repository": map[string]any{"name": repo, "owner": map[string]any{"login": "datum-cloud"}},
+					"repository": map[string]any{"name": repo, "visibility": "PUBLIC", "owner": map[string]any{"login": "datum-cloud"}},
+					"labels":     map[string]any{"totalCount": 30, "nodes": []any{map[string]any{"name": "enhancement"}, map[string]any{"name": "ux"}}},
 					"reactions":  map[string]any{"totalCount": num % 7},
 				}}
 			}
@@ -739,8 +741,9 @@ func TestIssueSummaries(t *testing.T) {
 		t.Errorf("transferred issue = %+v, want it answered from elsewhere", s)
 	}
 	want := IssueSummary{ID: "I_149", Ref: IssueRef{Org: "datum-cloud", Repo: "enhancements", Number: 149}, State: "open",
-		UpdatedAt: time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC), ThumbsUp: 149 % 7}
-	if s := got[142]; s == nil || *s != want {
+		UpdatedAt: time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC), Visibility: "public",
+		Labels: []string{"enhancement", "ux"}, LabelCount: 30, ThumbsUp: 149 % 7}
+	if s := got[142]; s == nil || !reflect.DeepEqual(*s, want) {
 		t.Errorf("got[142] = %+v, want %+v", s, want)
 	}
 
@@ -750,6 +753,72 @@ func TestIssueSummaries(t *testing.T) {
 	}
 	if _, err := app.Client(7).IssueSummaries(context.Background(), refs[:1]); err == nil {
 		t.Error("IssueSummaries() with a query error: want an error")
+	}
+}
+
+// TestRepositories reads 100 repositories per query by alias, follows
+// renames, and leaves a nil for a repository that isn't returned.
+func TestRepositories(t *testing.T) {
+	f, app := newFake(t)
+	var batches []int
+	f.graphql = func(w http.ResponseWriter, q string, vars map[string]any) {
+		n := len(vars) / 2
+		batches = append(batches, n)
+		data := map[string]any{}
+		var errs []any
+		for i := range n {
+			alias := "r" + strconv.Itoa(i)
+			if !strings.Contains(q, alias+": repository(owner: $o"+strconv.Itoa(i)+", name: $r"+strconv.Itoa(i)+")") {
+				t.Errorf("query has no alias %s", alias)
+			}
+			repo := vars["r"+strconv.Itoa(i)].(string)
+			switch repo {
+			case "gone":
+				data[alias] = nil
+				errs = append(errs, map[string]any{"type": "NOT_FOUND", "path": []any{alias}, "message": "Could not resolve to a Repository"})
+			case "secret":
+				data[alias] = map[string]any{"name": repo, "visibility": "PRIVATE", "owner": map[string]any{"login": "datum-cloud"}}
+			case "old":
+				data[alias] = map[string]any{"name": "new", "visibility": "PUBLIC", "owner": map[string]any{"login": "datum-cloud"}}
+			default:
+				data[alias] = map[string]any{"name": repo, "visibility": "PUBLIC", "owner": map[string]any{"login": "datum-cloud"}}
+			}
+		}
+		resp := map[string]any{"data": data}
+		if len(errs) > 0 {
+			resp["errors"] = errs
+		}
+		respond(w, resp)
+	}
+	refs := []RepositoryRef{{Org: "datum-cloud", Repo: "gone"}, {Org: "datum-cloud", Repo: "secret"}, {Org: "datum-cloud", Repo: "old"}}
+	for i := range 120 {
+		refs = append(refs, RepositoryRef{Org: "datum-cloud", Repo: fmt.Sprintf("repo%d", i)})
+	}
+	got, err := app.Client(7).Repositories(context.Background(), refs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(batches, []int{100, 23}) {
+		t.Errorf("batches = %v, want [100 23]", batches)
+	}
+	if len(got) != len(refs) || got[0] != nil {
+		t.Fatalf("Repositories() = %d, first %v; want %d with the gone one nil", len(got), got[0], len(refs))
+	}
+	if *got[1] != (Repository{Ref: RepositoryRef{Org: "datum-cloud", Repo: "secret"}, Visibility: "private"}) {
+		t.Errorf("private repository = %+v", got[1])
+	}
+	if got[2].Ref.Repo != "new" {
+		t.Errorf("renamed repository = %+v, want it answered as new", got[2])
+	}
+	if *got[122] != (Repository{Ref: RepositoryRef{Org: "datum-cloud", Repo: "repo119"}, Visibility: "public"}) {
+		t.Errorf("got[122] = %+v", got[122])
+	}
+
+	f.graphql = func(w http.ResponseWriter, _ string, _ map[string]any) {
+		respond(w, map[string]any{"errors": []any{map[string]any{"type": "INTERNAL", "message": "Something went wrong"}}})
+	}
+	if _, err := app.Client(7).Repositories(context.Background(), refs[:1]); err == nil {
+		t.Error("Repositories() with a query error: want an error")
 	}
 }
 

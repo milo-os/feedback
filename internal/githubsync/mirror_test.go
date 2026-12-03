@@ -13,6 +13,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -135,8 +136,8 @@ func (f *fakeGitHub) DiscussionCategory(_ context.Context, installationID int64,
 		return nil, err
 	}
 	out := &github.DiscussionCategory{Visibility: "public", Found: true}
-	if f.privateRepos[repoKey(owner, repo)] {
-		out.Visibility = "private"
+	if v, ok := f.repoVisibility[repoKey(owner, repo)]; ok {
+		out.Visibility = v
 	}
 	for _, d := range f.discussions {
 		if strings.EqualFold(d.Org, owner) && strings.EqualFold(d.Repo, repo) && strings.EqualFold(d.Category, category) {
@@ -144,18 +145,6 @@ func (f *fakeGitHub) DiscussionCategory(_ context.Context, installationID int64,
 		}
 	}
 	slices.SortFunc(out.Discussions, func(a, b github.DiscussionSummary) int { return int(a.Number - b.Number) })
-	return out, nil
-}
-
-func (f *fakeGitHub) PublicRepositories(_ context.Context, installationID int64, repos []github.RepoRef) (map[string]bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := map[string]bool{}
-	for _, r := range repos {
-		if k := repoKey(r.Org, r.Repo); !f.privateRepos[k] {
-			out[k] = true
-		}
-	}
 	return out, nil
 }
 
@@ -525,6 +514,53 @@ func TestReleaseKeepsItsCoverImage(t *testing.T) {
 	}
 }
 
+// TestFailingMirrorsDontPinTheSweep: a milestone or discussion that keeps
+// failing is reported, and read again by each sweep, but doesn't hold back
+// the incremental window or fill the issue retry list.
+func TestFailingMirrorsDontPinTheSweep(t *testing.T) {
+	c := milo(t)
+	gh := newFakeGitHub()
+	src := mirrorSource(t, c)
+	org := src.Spec.GitHub.Org
+	s, clk := clockedSyncer(c, gh)
+	r := &SourceReconciler{Client: c, Syncer: s}
+	gh.putMilestone(testMilestone(src, 1))
+	gh.putDiscussion(testDiscussion(src, 2))
+	gh.fail[key(org, "roadmap", 1)] = errors.New("GitHub is down")
+	gh.fail[key(org, "datum", 2)] = errors.New("GitHub is down")
+
+	t0 := clk.now()
+	_, got := reconcileSource(t, r, src)
+	for range 2 {
+		ready := meta.FindStatusCondition(got.Status.Conditions, v1.FeedbackSourceConditionReady)
+		if ready == nil || ready.Reason != v1.FeedbackSourceReasonSyncFailed || !strings.Contains(ready.Message, "milestone 1") || !strings.Contains(ready.Message, "discussion 2") {
+			t.Fatalf("Ready = %+v, want the failures reported", ready)
+		}
+		if sw := got.Status.Sweeps; sw == nil || sw.UpdatedSince == nil || !sw.UpdatedSince.Time.Equal(clk.now().Truncate(time.Second)) || sw.Retry != nil {
+			t.Fatalf("sweeps = %+v; want the window moved on and no issues to retry", sw)
+		}
+		ms, ds := gh.takeReads()
+		if !slices.Contains(ms, key(org, "roadmap", 1)) || !slices.Contains(ds, key(org, "datum", 2)) {
+			t.Fatalf("reads = %v, %v; want both read again", ms, ds)
+		}
+		clk.add(r.interval())
+		_, got = reconcileSource(t, r, src)
+	}
+	if !got.Status.Sweeps.UpdatedSince.After(t0) {
+		t.Errorf("updatedSince = %s, want after %s", got.Status.Sweeps.UpdatedSince, t0)
+	}
+
+	delete(gh.fail, key(org, "roadmap", 1))
+	delete(gh.fail, key(org, "datum", 2))
+	clk.add(r.interval())
+	_, got = reconcileSource(t, r, src)
+	if ready := meta.FindStatusCondition(got.Status.Conditions, v1.FeedbackSourceConditionReady); ready == nil || ready.Status != metav1.ConditionTrue {
+		t.Errorf("Ready = %+v once GitHub answers", ready)
+	}
+	getRelease(t, c, v1.ReleaseName(org, "roadmap", 1))
+	getEntry(t, c, v1.ChangelogEntryName(org, "datum", 2))
+}
+
 func TestReleaseSweep(t *testing.T) {
 	ctx := context.Background()
 	c := milo(t)
@@ -580,7 +616,7 @@ func TestReleaseSweep(t *testing.T) {
 	} else if _, ok := errors.AsType[*github.RateLimitError](err); !ok {
 		t.Fatalf("SweepReleases() = %v, want a rate limit", err)
 	}
-	if _, err := r.SweepUpdated(ctx, src, mirrorTime); err == nil {
+	if _, err := r.SweepUpdated(ctx, src, mirrorTime, nil); err == nil {
 		t.Fatal("SweepUpdated() succeeded under a rate limit")
 	} else if _, ok := errors.AsType[*github.RateLimitError](err); !ok {
 		t.Fatalf("SweepUpdated() = %v, want a rate limit", err)
@@ -607,7 +643,8 @@ func TestChangelogEntrySync(t *testing.T) {
 	org := src.Spec.GitHub.Org
 	d := testDiscussion(src, 303)
 	gh.putDiscussion(d)
-	gh.privateRepos[repoKey(org, "secret")] = true
+	gh.repoVisibility[repoKey(org, "roadmap")] = "public"
+	gh.repoVisibility[repoKey(org, "secret")] = "private"
 	createPost(t, c, v1.PostName(org, "roadmap", 1))
 	createPost(t, c, v1.PostName(org, "secret", 3))
 	name := v1.ChangelogEntryName(org, "datum", 303)
