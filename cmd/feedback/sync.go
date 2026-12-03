@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/spf13/cobra"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -16,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
+	"go.miloapis.com/feedback/internal/ghwebhook"
 	"go.miloapis.com/feedback/internal/github"
 	"go.miloapis.com/feedback/internal/githubsync"
 	"go.miloapis.com/feedback/internal/version"
@@ -31,8 +33,14 @@ type syncOptions struct {
 	privateKeyFile          string
 	githubURL               string
 	interval                time.Duration
+	fullInterval            time.Duration
+	reactionsInterval       time.Duration
+	overlap                 time.Duration
 	retry                   time.Duration
 	minRateLimit            int
+	nats                    natsFlags
+	consumer                string
+	workers                 int
 }
 
 func newSyncCommand() *cobra.Command {
@@ -41,14 +49,25 @@ func newSyncCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "sync",
 		Short: "Sync posts from the GitHub issues each FeedbackSource selects",
-		Long: `sync sweeps each FeedbackSource in Milo on an interval: it searches GitHub
-for the issues the source includes, creates, updates and deletes their posts,
-and reports the result on the source's status.
+		Long: `sync sweeps each FeedbackSource in Milo: it searches GitHub for the issues
+the source includes, creates, updates and deletes their posts, and reports the
+result on the source's status. An incremental sweep every --sweep-interval
+syncs the issues updated since the last one; a full sweep every
+--full-sweep-interval, or when the spec or the
+feedback.miloapis.com/resync-requested-at annotation changes, syncs every
+issue and removes posts that no longer match; a 👍 sweep every
+--reactions-sweep-interval refreshes open posts' GitHub reactions and the
+project Status of planned and picked-up posts.
 
 It authenticates as the GitHub App. The app ID comes from --github-app-id or
 GITHUB_APP_ID, and the private key from --github-app-private-key-file or, if
 that is empty, the PEM in GITHUB_APP_PRIVATE_KEY. Each FeedbackSource names
-its installation.`,
+its installation.
+
+With --nats-url, it also consumes the events feedback-webhook queues: each
+names an issue, which it re-reads and syncs the way sweeps do, or a
+repository change, which starts a sweep of the source. Without it, only
+sweeps run.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zapOpts)))
 			return runSync(o)
@@ -63,9 +82,15 @@ its installation.`,
 	f.Int64Var(&o.appID, "github-app-id", 0, "GitHub App ID. Defaults to GITHUB_APP_ID.")
 	f.StringVar(&o.privateKeyFile, "github-app-private-key-file", "", "File holding the GitHub App's PEM private key. Empty reads the key from GITHUB_APP_PRIVATE_KEY.")
 	f.StringVar(&o.githubURL, "github-api-url", github.DefaultBaseURL, "GitHub API base URL.")
-	f.DurationVar(&o.interval, "sweep-interval", githubsync.DefaultInterval, "Time between sweeps of a FeedbackSource.")
+	f.DurationVar(&o.interval, "sweep-interval", githubsync.DefaultInterval, "Time between incremental sweeps of a FeedbackSource, which sync the issues updated since the last search sweep.")
+	f.DurationVar(&o.fullInterval, "full-sweep-interval", githubsync.DefaultFullInterval, "Time between full sweeps of a FeedbackSource, which sync every issue it includes and remove posts that no longer match.")
+	f.DurationVar(&o.reactionsInterval, "reactions-sweep-interval", githubsync.DefaultReactionsInterval, "Time between 👍 sweeps of a FeedbackSource's open posts.")
+	f.DurationVar(&o.overlap, "sweep-overlap", githubsync.DefaultOverlap, "How far before the last search sweep started an incremental sweep searches from, for clock skew and GitHub's search index lag.")
 	f.DurationVar(&o.retry, "sweep-retry", githubsync.DefaultRetry, "Time before a failed sweep is tried again.")
 	f.IntVar(&o.minRateLimit, "min-rate-limit", githubsync.DefaultMinRateLimit, "GitHub API points a sweep keeps in hand; with fewer left, it waits for the limit to reset.")
+	o.nats.bind(f, "NATS server URL, such as tls://nats.nats-system.svc.cluster.local:4222, to consume webhook events from. Empty runs sweeps only.")
+	f.StringVar(&o.consumer, "nats-consumer", githubsync.DefaultConsumer, "Durable JetStream consumer of webhook events. It must exist.")
+	f.IntVar(&o.workers, "webhook-workers", githubsync.DefaultWorkers, "Webhook events handled at once. Events for one item are handled in order.")
 	goFlags := flag.NewFlagSet("zap", flag.ExitOnError)
 	zapOpts.BindFlags(goFlags)
 	f.AddGoFlagSet(goFlags)
@@ -156,14 +181,40 @@ func runSync(o syncOptions) error {
 
 	syncer := &githubsync.Syncer{Client: mgr.GetClient(), GitHub: githubsync.App{App: app}}
 	r := &githubsync.SourceReconciler{
-		Client:       mgr.GetClient(),
-		Syncer:       syncer,
-		Interval:     o.interval,
-		Retry:        o.retry,
-		MinRateLimit: o.minRateLimit,
+		Client:            mgr.GetClient(),
+		Reader:            mgr.GetAPIReader(),
+		Syncer:            syncer,
+		Interval:          o.interval,
+		FullInterval:      o.fullInterval,
+		ReactionsInterval: o.reactionsInterval,
+		Overlap:           o.overlap,
+		Retry:             o.retry,
+		MinRateLimit:      o.minRateLimit,
 	}
 	if err := r.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setting up the sweep: %w", err)
+	}
+	if o.nats.url != "" {
+		nc, err := ghwebhook.Connect(o.nats.options("feedback-sync"))
+		if err != nil {
+			return err
+		}
+		defer nc.Close()
+		js, err := jetstream.New(nc)
+		if err != nil {
+			return err
+		}
+		if err := mgr.Add(&githubsync.Consumer{
+			JS:      js,
+			Stream:  o.nats.stream,
+			Name:    o.consumer,
+			Workers: o.workers,
+			Handler: &githubsync.WebhookHandler{Client: mgr.GetClient(), Syncer: syncer, Sweep: r.RequestSweep},
+		}); err != nil {
+			return err
+		}
+	} else {
+		log.Info("No --nats-url; syncing with sweeps only")
 	}
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		return err

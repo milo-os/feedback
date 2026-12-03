@@ -1,0 +1,11 @@
+# The JetStream stream feedback-webhook publishes GitHub webhook events to,
+# and feedback-sync's durable consumer of it, for NACK. The environment
+# applies this where its NACK controller watches (targetNamespace) and sets
+# replicas for its NATS cluster. internal/ghwebhook.StreamConfig mirrors the
+# stream for tests.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - stream.yaml
+  - consumer.yaml

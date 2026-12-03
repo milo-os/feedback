@@ -108,6 +108,7 @@ tasks:
     cmds:
       - kustomize build config/base > /dev/null
       - kustomize build config/overlays/core-control-plane > /dev/null
+      - kustomize build config/nats-streams > /dev/null
 
   # End-to-end tests. See "End-to-end tests" in README.md.
   e2e:up:
