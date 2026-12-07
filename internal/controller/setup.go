@@ -1,6 +1,7 @@
 // Package controller holds the operator's reconcilers. Each one makes
 // something that follows from a request true shortly after it: a follow for
-// a new vote, a post's vote totals, votes moved off a merged post.
+// a new vote, a post's vote totals and delivery stage, votes moved off a
+// merged post.
 //
 // Every step is idempotent and keyed on deterministic names, so a crash or a
 // retry never duplicates a vote or a follow.
@@ -43,6 +44,7 @@ func Setup(ctx context.Context, mgr ctrl.Manager, o Options) error {
 	c := mgr.GetClient()
 	for _, r := range []interface{ SetupWithManager(ctrl.Manager) error }{
 		&PostVotesReconciler{Client: c, Options: o},
+		&DeliveryReconciler{Client: c, Options: o},
 		&VoteReconciler{Client: c, Options: o},
 		&MergeReconciler{Client: c},
 		&SubmissionReconciler{Client: c, Files: o.Files},

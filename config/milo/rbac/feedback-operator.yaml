@@ -16,6 +16,10 @@ rules:
   - apiGroups: [feedback.miloapis.com]
     resources: [posts/status, votes/status, submissions/status, submissionreviews/status, securityreports/status]
     verbs: [get, update, patch]
+  # patch only to apply a post's feedback.miloapis.com/stage label.
+  - apiGroups: [feedback.miloapis.com]
+    resources: [posts]
+    verbs: [patch]
   - apiGroups: [feedback.miloapis.com]
     resources: [votes, subscriptions, submissionreviews, securityreports, securityreporttriages, securityacknowledgements, feedbackdigests]
     verbs: [create, update, patch, delete]
