@@ -345,6 +345,19 @@ func TestIssue(t *testing.T) {
 	if app.Client(7) != c {
 		t.Error("Client() should return the same client for an installation")
 	}
+	// Without pull request read permission, the issue is read without its
+	// closing pull requests.
+	f.graphql = func(w http.ResponseWriter, q string, vars map[string]any) {
+		is := issueJSON(912, created)
+		is["closedByPullRequestsReferences"] = nil
+		respond(w, map[string]any{
+			"data":   map[string]any{"repository": map[string]any{"issue": is}},
+			"errors": []any{map[string]any{"type": "FORBIDDEN", "path": []any{"repository", "issue", "closedByPullRequestsReferences"}, "message": "Resource not accessible by integration"}},
+		})
+	}
+	if is, err := c.Issue(ctx, "datum-cloud", "enhancements", 912, ""); err != nil || is.PullRequests != 0 || is.SubIssues != 3 {
+		t.Errorf("Issue() without pull request access = %+v, %v; want it without pull requests", is, err)
+	}
 }
 
 func TestRetriesWithANewTokenOn401(t *testing.T) {

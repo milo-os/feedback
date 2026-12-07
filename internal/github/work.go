@@ -194,14 +194,14 @@ func (c *Client) Work(ctx context.Context, owner, repo string, number int32, sta
 }
 
 // workIgnorable reports whether the data that came with a Work read's
-// errors can be used: each is ignorable as for Issue, or is about one
-// sub-issue or pull request, which comes back null and is left out. GitHub
-// refuses, rather than nulls, work in a repository the installation can't
-// see. An error about a whole list isn't ignorable: an empty list would
-// read as no work.
+// errors can be used: each is ignorable as for Issue, so pull requests
+// GitHub refuses are left out, or is about one sub-issue, which comes back
+// null and is left out. GitHub refuses, rather than nulls, work in a
+// repository the installation can't see. An error about the whole list of
+// sub-issues isn't ignorable: an empty list would read as no work.
 func (e Errors) workIgnorable() bool {
 	for _, x := range e {
-		if x.Type == "NOT_FOUND" || slices.Contains(x.Path, any("projectItems")) || aboutOneNode(x.Path) {
+		if x.Type == "NOT_FOUND" || slices.Contains(x.Path, any("projectItems")) || slices.Contains(x.Path, any("closedByPullRequestsReferences")) || aboutOneNode(x.Path) {
 			continue
 		}
 		return false
@@ -209,12 +209,11 @@ func (e Errors) workIgnorable() bool {
 	return len(e) > 0
 }
 
-// aboutOneNode reports whether path points into one entry of a list of
-// sub-issues or pull requests: "subIssues" or
-// "closedByPullRequestsReferences", then "nodes" and an index.
+// aboutOneNode reports whether path points into one sub-issue: "subIssues",
+// then "nodes" and an index.
 func aboutOneNode(path []any) bool {
 	for i, p := range path {
-		if (p == any("subIssues") || p == any("closedByPullRequestsReferences")) && i+2 < len(path) && path[i+1] == any("nodes") {
+		if p == any("subIssues") && i+2 < len(path) && path[i+1] == any("nodes") {
 			if _, ok := path[i+2].(float64); ok {
 				return true
 			}

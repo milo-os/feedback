@@ -83,12 +83,16 @@ func (e Errors) Error() string {
 
 // ignorable reports whether the data that came with these errors can be
 // used: every error is NOT_FOUND (the node is null and the caller checks for
-// it), or is about a project item. An installation can't read another org's
-// project, so GitHub may refuse an item's project while returning the issue;
-// feedback-sync reads such projects through their own org's installation.
+// it), or is about a project item or a closing pull request. An
+// installation can't read another org's project, so GitHub may refuse an
+// item's project while returning the issue; feedback-sync reads such
+// projects through their own org's installation. Without pull request read
+// permission, or for a pull request in a repository it can't see, GitHub
+// refuses closing pull requests while returning the issue: the issue is
+// synced without them.
 func (e Errors) ignorable() bool {
 	for _, x := range e {
-		if x.Type != "NOT_FOUND" && !slices.Contains(x.Path, any("projectItems")) {
+		if x.Type != "NOT_FOUND" && !slices.Contains(x.Path, any("projectItems")) && !slices.Contains(x.Path, any("closedByPullRequestsReferences")) {
 			return false
 		}
 	}
