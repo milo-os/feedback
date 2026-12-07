@@ -104,7 +104,9 @@ one per org: a sweep treats every post of its org as its own.
     or not returned are re-synced through `SyncIssue`, which removes or
     moves them, since none of those changes moves an issue's update time.
     If a repository GitHub didn't return had posts that were then removed,
-    a full sweep follows to find their issues wherever they went.
+    a full sweep follows to find their issues wherever they went. Posts
+    with work items in a repository that changed are re-synced the same
+    way, which drops work that is no longer public.
   - **Full**, every `--full-sweep-interval` (24 hours), when the source is
     created or its spec changes, when a webhook asks for one, and when the
     `feedback.miloapis.com/resync-requested-at` annotation gets a new
@@ -126,7 +128,9 @@ one per org: a sweep treats every post of its org as its own.
     `feedback-sync-reactions`. Posts planned or picked up (`planning`,
     `on-deck`, `in-progress`) have their project Status read too, since a
     Status change doesn't move the issue's update time, and are re-synced
-    when it maps to another state.
+    when it maps to another state. Their work items are read again too,
+    since pull requests aren't webhook-driven, as are those of any open
+    post whose issue gained or lost sub-issues or closing pull requests.
 
   To resync a source now:
 
@@ -154,6 +158,24 @@ one per org: a sweep treats every post of its org as its own.
   deleted; the operator keeps its votes for 30 days. A transferred issue's
   old post is closed and marked merged into the post for its new location,
   so the operator moves its votes and follows there.
+- **Work items.** After a post is written, the work behind its issue is
+  read when the issue has sub-issues or closing pull requests (counted in
+  the same read as the issue), or the post has work to remove: its
+  sub-issues, one level deep and in any repository, each with its status
+  mapped like a post's and its open and merged closing pull requests,
+  then the open and merged pull requests that close the post itself.
+  Sub-issues are read only when there are some, since they are most of
+  the query's cost. Only public work is kept: an issue or pull request in
+  a private or internal repository isn't listed, counted or named.
+  `status.delivery.work` gets `items` (refs as `<org>/<repo>#<number>` in
+  lower case), and `total` and `done`, counting sub-issues when there are
+  any (not those closed as not planned; done when shipped) and otherwise
+  pull requests (done when merged). They are applied as
+  `feedback-sync-work`, which owns nothing else; the operator owns the
+  rest of `status.delivery` and works out the stage from them. An
+  `issues` or project item event for an issue that a post lists as a
+  sub-issue re-syncs that post, found by scanning the post cache, so a
+  sub-issue's progress reaches its parent straight away.
 - **Releases.** Each milestone in the source's `milestones.repository`
   becomes a `Release` named `<org>.<repo>.<milestone number>`, which stays
   the same when the milestone is renamed. Its status has the title; a

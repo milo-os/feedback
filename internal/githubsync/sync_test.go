@@ -135,6 +135,11 @@ type fakeGitHub struct {
 	repoMoves map[string]github.RepositoryRef
 	// repoReads are the repositories Repositories was asked for, per call.
 	repoReads [][]string
+	// work is the work behind each issue, by key. Issues with none have no
+	// entry.
+	work map[string]*github.Work
+	// workReads are the keys Work read, with whether it read sub-issues.
+	workReads []string
 }
 
 func newFakeGitHub() *fakeGitHub {
@@ -169,7 +174,18 @@ func (f *fakeGitHub) Issue(_ context.Context, installationID int64, owner, repo 
 	}
 	cp := *is
 	cp.Labels = slices.Clone(is.Labels)
+	cp.SubIssues, cp.PullRequests = f.workCounts(&cp)
 	return &cp, nil
+}
+
+// workCounts are how many sub-issues and closing pull requests the fake
+// has for an issue. The caller holds f.mu.
+func (f *fakeGitHub) workCounts(is *github.Issue) (subIssues, pullRequests int) {
+	w := f.work[key(is.Org, is.Repo, is.Number)]
+	if w == nil {
+		return 0, 0
+	}
+	return len(w.SubIssues), len(w.PullRequests)
 }
 
 func (f *fakeGitHub) ProjectItems(_ context.Context, org string, ids []string, _ string) (map[string][]github.ProjectItem, error) {
@@ -239,6 +255,7 @@ func (f *fakeGitHub) search(query string) ([]github.Issue, error) {
 		if strings.EqualFold(is.Org, org) && is.Visibility == "public" && !f.unindexed[k] && !is.UpdatedAt.Before(since) {
 			cp := *is
 			cp.Labels = slices.Clone(is.Labels)
+			cp.SubIssues, cp.PullRequests = f.workCounts(&cp)
 			out = append(out, cp)
 		}
 	}
@@ -304,6 +321,7 @@ func (f *fakeGitHub) IssueSummaries(_ context.Context, installationID int64, ref
 			Labels: slices.Clone(is.Labels[:min(len(is.Labels), 25)]), LabelCount: len(is.Labels),
 			ThumbsUp: len(f.reactions[key(is.Org, is.Repo, is.Number)]),
 		}
+		out[i].SubIssues, out[i].PullRequests = f.workCounts(is)
 	}
 	return out, nil
 }
@@ -356,6 +374,35 @@ func (f *fakeGitHub) ThumbsUp(_ context.Context, installationID int64, owner, re
 	}
 	rs := f.reactions[key(is.Org, is.Repo, is.Number)]
 	return &github.Reactions{Ref: github.IssueRef{Org: is.Org, Repo: is.Repo, Number: is.Number}, Total: len(rs), Users: slices.Clone(rs)}, nil
+}
+
+// Work returns the work the fake has for an issue, answering for a
+// transferred one from where it is now. Without subIssues it leaves them
+// out, as GitHub does.
+func (f *fakeGitHub) Work(_ context.Context, installationID int64, owner, repo string, number int32, _ string, subIssues bool) (*github.Work, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	k := key(owner, repo, number)
+	f.workReads = append(f.workReads, fmt.Sprintf("%s sub-issues=%t", k, subIssues))
+	if installationID == 0 {
+		return nil, fmt.Errorf("no installation")
+	}
+	if err := f.fail["work "+k]; err != nil {
+		return nil, err
+	}
+	is, ok := f.issues[k]
+	if !ok {
+		return nil, github.ErrNotFound
+	}
+	ref := github.IssueRef{Org: is.Org, Repo: is.Repo, Number: is.Number}
+	w := &github.Work{Ref: ref}
+	if have := f.work[key(is.Org, is.Repo, is.Number)]; have != nil {
+		w.PullRequests = slices.Clone(have.PullRequests)
+		if subIssues {
+			w.SubIssues = slices.Clone(have.SubIssues)
+		}
+	}
+	return w, nil
 }
 
 func (f *fakeGitHub) InstallationID(_ context.Context, org string) (int64, error) {

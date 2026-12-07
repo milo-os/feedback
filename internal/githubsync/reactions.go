@@ -30,7 +30,11 @@ import (
 //   - for posts planned or picked up, reads the issue's project Status and
 //     re-syncs the post when it maps to another state. A project Status
 //     change doesn't move an issue's updatedAt, so incremental sweeps
-//     can't see it.
+//     can't see it;
+//   - reads the work behind posts planned or picked up, and behind posts
+//     whose issue has gained or lost work, and applies it (SyncWork).
+//     Pull requests aren't webhook-driven, and linking one doesn't
+//     always move the issue's updatedAt.
 //
 // It returns how many open posts it checked. Failures of single posts are
 // returned as an *ItemsFailedError once the sweep has finished; a rate
@@ -130,6 +134,25 @@ func (r *SourceReconciler) SweepReactions(ctx context.Context, src *v1.FeedbackS
 		logf.FromContext(ctx).V(1).Info("Re-synced a post the 👍 sweep found out of date", "post", p.Name, "result", res)
 	}
 
+	for i, p := range posts {
+		if resync[i] || sums[i] == nil || !workDue(p, sums[i]) {
+			continue
+		}
+		res, err := r.Syncer.SyncWork(ctx, src, p, sums[i].SubIssues, sums[i].PullRequests)
+		if _, ok := errors.AsType[*github.RateLimitError](err); ok {
+			count("failed")
+			return len(posts), err
+		}
+		if err != nil {
+			count("failed")
+			itemErrs = append(itemErrs, err)
+			continue
+		}
+		if res == Updated {
+			count(res)
+		}
+	}
+
 	for _, i := range reacted {
 		_, err := r.Syncer.SyncReactions(ctx, src, posts[i])
 		if _, ok := errors.AsType[*github.RateLimitError](err); ok {
@@ -143,6 +166,18 @@ func (r *SourceReconciler) SweepReactions(ctx context.Context, src *v1.FeedbackS
 		return len(posts), &ItemsFailedError{Err: errors.Join(itemErrs...)}
 	}
 	return len(posts), nil
+}
+
+// workDue reports whether the 👍 sweep reads the work behind an open post:
+// it is planned or picked up and has work, whose pull requests change
+// without its issue changing; or its issue has work and the post none, or
+// the other way round, as when a pull request was linked to it.
+func workDue(p *v1.Post, s *github.IssueSummary) bool {
+	has := hasWork(&p.Status)
+	if s.SubIssues == 0 && s.PullRequests == 0 {
+		return has
+	}
+	return !has || inDelivery(p)
 }
 
 // labelsChanged reports whether an issue's labels differ from those its

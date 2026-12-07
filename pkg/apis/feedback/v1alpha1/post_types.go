@@ -267,14 +267,19 @@ type DeliveryEvent struct {
 }
 
 // DeliveryWork summarises sub-issues and linked pull requests. Only public
-// issues and pull requests are included.
+// issues and pull requests are included. feedback-sync writes total, done
+// and items; the operator writes partShipped.
 type DeliveryWork struct {
 	// Total and Done count sub-issues when there are any, otherwise linked
-	// pull requests.
+	// pull requests. A sub-issue closed as not planned and a pull request
+	// closed without merging aren't counted. A sub-issue is done when its
+	// status is shipped, and a pull request when it is merged.
 	// +optional
 	Total int32 `json:"total,omitempty"`
 	// +optional
 	Done int32 `json:"done,omitempty"`
+	// Items are the post's sub-issues, in GitHub's order, then the pull
+	// requests that close the post itself.
 	// +optional
 	// +listType=atomic
 	Items []WorkItem `json:"items,omitempty"`
@@ -288,13 +293,19 @@ type DeliveryWork struct {
 type WorkItem struct {
 	// Kind is "issue" or "pullRequest".
 	Kind string `json:"kind"`
-	// Ref is "<org>/<repo>#<number>".
+	// Ref is "<org>/<repo>#<number>", in lower case.
 	Ref   string `json:"ref"`
 	Title string `json:"title,omitempty"`
 	// State is "open", "closed" or "merged".
 	State string `json:"state"`
 	URL   string `json:"url,omitempty"`
-	// PullRequests are the pull requests that close this issue.
+	// Status is a sub-issue's status, mapped from its Status on the
+	// source's project and its state as a post's is. Pull requests have
+	// none.
+	// +optional
+	Status PostState `json:"status,omitempty"`
+	// PullRequests are the open and merged pull requests that close this
+	// issue.
 	// +optional
 	// +listType=atomic
 	PullRequests []PullRequestRef `json:"pullRequests,omitempty"`
@@ -302,7 +313,9 @@ type WorkItem struct {
 
 // PullRequestRef is a pull request linked to a work item.
 type PullRequestRef struct {
-	Ref   string `json:"ref"`
+	// Ref is "<org>/<repo>#<number>", in lower case.
+	Ref string `json:"ref"`
+	// State is "open" or "merged".
 	State string `json:"state"`
 }
 

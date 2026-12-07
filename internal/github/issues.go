@@ -36,6 +36,10 @@ type Issue struct {
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
 	ProjectItems []ProjectItem
+	// SubIssues is how many sub-issues the issue has, and PullRequests
+	// how many pull requests close it, open or closed. Work reads them.
+	SubIssues    int
+	PullRequests int
 }
 
 // ProjectItem is an issue's entry on a GitHub project.
@@ -57,6 +61,8 @@ fragment issueFields on Issue {
   repository { name visibility owner { login } }
   labels(first: 100) { totalCount nodes { name } }
   projectItems(first: 20, includeArchived: false) { totalCount nodes { ...projectItemFields } }
+  subIssuesSummary { total }
+  closedByPullRequestsReferences(first: 1, includeClosedPrs: true) { totalCount }
 }
 fragment projectItemFields on ProjectV2Item {
   project { number owner { ... on Organization { login } ... on User { login } } }
@@ -92,7 +98,13 @@ type issueNode struct {
 			Name string `json:"name"`
 		} `json:"nodes"`
 	} `json:"labels"`
-	ProjectItems projectItems `json:"projectItems"`
+	ProjectItems     projectItems `json:"projectItems"`
+	SubIssuesSummary struct {
+		Total int `json:"total"`
+	} `json:"subIssuesSummary"`
+	ClosedBy struct {
+		TotalCount int `json:"totalCount"`
+	} `json:"closedByPullRequestsReferences"`
 }
 
 type projectItems struct {
@@ -159,6 +171,8 @@ func (n *issueNode) issue() Issue {
 		CreatedAt:    n.CreatedAt,
 		UpdatedAt:    n.UpdatedAt,
 		ProjectItems: n.ProjectItems.items(),
+		SubIssues:    n.SubIssuesSummary.Total,
+		PullRequests: n.ClosedBy.TotalCount,
 	}
 	if n.IssueType != nil {
 		is.IssueType = n.IssueType.Name

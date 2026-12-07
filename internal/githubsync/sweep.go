@@ -678,10 +678,11 @@ func (r *SourceReconciler) SweepUpdated(ctx context.Context, src *v1.FeedbackSou
 }
 
 // checkRepositories reads the name and visibility of every repository the
-// source's posts are in, open or closed, in one query per 100. The posts of
-// a repository that isn't public any more, was renamed or transferred, or
-// that GitHub didn't return are re-synced through SyncIssue, which removes
-// or moves them. None of those changes moves an issue's update time, so
+// source's posts are in, open or closed, or have work in, in one query per
+// 100. The posts of a repository that isn't public any more, was renamed or
+// transferred, or that GitHub didn't return are re-synced through
+// SyncIssue, which removes or moves them, and so are posts with work there,
+// which drops work that is no longer public. None of those changes moves an issue's update time, so
 // without a webhook an incremental search can't see them.
 //
 // When a repository GitHub didn't return had posts SyncIssue then deleted,
@@ -695,8 +696,21 @@ func (r *SourceReconciler) checkRepositories(ctx context.Context, src *v1.Feedba
 		return fmt.Errorf("listing posts: %w", err)
 	}
 	prefix := strings.ToLower(gh.Org) + "."
-	byRepo := map[string][]*v1.Post{}
+	// byRepo are the posts in each repository, and byWorkRepo the posts
+	// with work in each, keyed "org/repo" in lower case.
+	byRepo, byWorkRepo := map[string][]*v1.Post{}, map[string][]*v1.Post{}
 	var refs []github.RepositoryRef
+	add := func(m map[string][]*v1.Post, org, repo string, p *v1.Post) {
+		k := strings.ToLower(org + "/" + repo)
+		if _, ok := byRepo[k]; !ok {
+			if _, ok := byWorkRepo[k]; !ok {
+				refs = append(refs, github.RepositoryRef{Org: org, Repo: repo})
+			}
+		}
+		if !slices.Contains(m[k], p) {
+			m[k] = append(m[k], p)
+		}
+	}
 	for i := range list.Items {
 		p := &list.Items[i]
 		// A merged post stays where its issue was; the post it was merged
@@ -704,17 +718,20 @@ func (r *SourceReconciler) checkRepositories(ctx context.Context, src *v1.Feedba
 		if p.DeletionTimestamp != nil || p.Status.MergedInto != "" || p.Status.GitHub == nil || p.Status.GitHub.Number == 0 || !ownedBy(p, gh.Org, prefix) {
 			continue
 		}
-		k := strings.ToLower(p.Status.GitHub.Repository)
-		if _, ok := byRepo[k]; !ok {
-			refs = append(refs, github.RepositoryRef{Org: p.Status.GitHub.Org, Repo: p.Status.GitHub.Repository})
+		add(byRepo, p.Status.GitHub.Org, p.Status.GitHub.Repository, p)
+		for _, it := range workOf(&p.Status).Items {
+			for _, ref := range append([]string{it.Ref}, prRefs(it.PullRequests)...) {
+				if r, ok := parseIssueRef(ref); ok {
+					add(byWorkRepo, r.Org, r.Repo, p)
+				}
+			}
 		}
-		byRepo[k] = append(byRepo[k], p)
 	}
 	if len(refs) == 0 {
 		return nil
 	}
 	slices.SortFunc(refs, func(a, b github.RepositoryRef) int {
-		return strings.Compare(strings.ToLower(a.Repo), strings.ToLower(b.Repo))
+		return strings.Compare(strings.ToLower(a.Org+"/"+a.Repo), strings.ToLower(b.Org+"/"+b.Repo))
 	})
 	got, err := r.Syncer.GitHub.Repositories(ctx, gh.InstallationID, refs)
 	if err != nil {
@@ -722,6 +739,7 @@ func (r *SourceReconciler) checkRepositories(ctx context.Context, src *v1.Feedba
 	}
 	var errs []error
 	full := false
+	resynced := map[string]bool{}
 	for i, ref := range refs {
 		g := got[i]
 		if g != nil && g.Visibility == "public" && strings.EqualFold(g.Ref.Org, ref.Org) && strings.EqualFold(g.Ref.Repo, ref.Repo) {
@@ -731,9 +749,16 @@ func (r *SourceReconciler) checkRepositories(ctx context.Context, src *v1.Feedba
 		if g != nil {
 			why = fmt.Sprintf("it is %s at %s/%s", g.Visibility, g.Ref.Org, g.Ref.Repo)
 		}
-		posts := byRepo[strings.ToLower(ref.Repo)]
+		k := strings.ToLower(ref.Org + "/" + ref.Repo)
+		// A post with work there is re-synced too, which reads its work
+		// again and drops what is no longer public.
+		posts := append(slices.Clone(byRepo[k]), byWorkRepo[k]...)
 		logf.FromContext(ctx).Info("Re-syncing the posts of a repository that changed", "repository", ref.Org+"/"+ref.Repo, "reason", why, "posts", len(posts))
 		for _, p := range posts {
+			if resynced[p.Name] {
+				continue
+			}
+			resynced[p.Name] = true
 			res, err := r.Syncer.SyncIssue(ctx, src, p.Status.GitHub.Repository, p.Status.GitHub.Number)
 			if _, ok := errors.AsType[*github.RateLimitError](err); ok {
 				count("failed")
@@ -745,7 +770,7 @@ func (r *SourceReconciler) checkRepositories(ctx context.Context, src *v1.Feedba
 				continue
 			}
 			count(res)
-			if g == nil && res == Deleted {
+			if g == nil && res == Deleted && slices.Contains(byRepo[k], p) {
 				full = true
 			}
 		}
