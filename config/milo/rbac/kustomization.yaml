@@ -7,3 +7,4 @@ resources:
   - feedback-operator.yaml
   - feedback-sync.yaml
   - feedback-uploads.yaml
+  - feedback-webhook.yaml

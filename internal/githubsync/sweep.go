@@ -14,13 +14,17 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"go.miloapis.com/feedback/internal/github"
 	v1 "go.miloapis.com/feedback/pkg/apis/feedback/v1alpha1"
@@ -63,6 +67,9 @@ type SourceReconciler struct {
 	// DefaultMinRateLimit.
 	MinRateLimit int
 
+	// sweeps carries requests for a sweep now, from RequestSweep.
+	sweeps chan event.TypedGenericEvent[*v1.FeedbackSource]
+
 	mu sync.Mutex
 	// unwritten holds, by source name, the status of a finished sweep that
 	// couldn't be written, so a retry writes it without sweeping again.
@@ -70,6 +77,9 @@ type SourceReconciler struct {
 }
 
 type unwrittenStatus struct {
+	// uid and generation are the swept source's. A source created again
+	// under the same name is swept, not given this status.
+	uid        types.UID
 	generation int64
 	ready      metav1.Condition
 	completed  *v1.ReconcileStatus
@@ -117,7 +127,7 @@ func (r *SourceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, nil
 	}
 	now := r.Syncer.now()
-	if u, ok := r.takeUnwritten(src.Name); ok && u.generation == src.Generation && now.Before(u.next) {
+	if u, ok := r.takeUnwritten(src.Name); ok && u.uid == src.UID && u.generation == src.Generation && now.Before(u.next) {
 		return r.finish(ctx, &src, u)
 	}
 
@@ -163,6 +173,7 @@ func (r *SourceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		log.Error(sweepErr, "Some issues failed to sync", "postsSynced", synced)
 		failed.Message = truncate(sweepErr.Error(), maxMessage)
 		return r.finish(ctx, &src, unwrittenStatus{
+			uid:        src.UID,
 			generation: src.Generation,
 			ready:      failed,
 			completed:  &v1.ReconcileStatus{CompletedAt: metav1.NewTime(r.Syncer.now().UTC().Truncate(time.Second)), PostsSynced: int32(synced)},
@@ -178,6 +189,7 @@ func (r *SourceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 	log.Info("Swept source", "postsSynced", synced, "took", r.Syncer.now().Sub(start).Round(time.Millisecond))
 	return r.finish(ctx, &src, unwrittenStatus{
+		uid:        src.UID,
 		generation: src.Generation,
 		ready: metav1.Condition{
 			Type:    v1.FeedbackSourceConditionReady,
@@ -376,7 +388,9 @@ type sourceStatus struct {
 
 // writeStatus applies the Ready condition, the rate limit and, after a
 // successful sweep, lastReconcile. Every field is applied each time: an
-// apply drops what its manager applied before and left out.
+// apply drops what its manager applied before and left out. It writes only
+// to src: if src is gone, or another source has its name, nothing is
+// written (see applyStatusTo).
 func (r *SourceReconciler) writeStatus(ctx context.Context, src *v1.FeedbackSource, ready metav1.Condition, completed *v1.ReconcileStatus) error {
 	ready.ObservedGeneration = src.Generation
 	conds := slices.Clone(src.Status.Conditions)
@@ -406,7 +420,12 @@ func (r *SourceReconciler) writeStatus(ctx context.Context, src *v1.FeedbackSour
 		"metadata":   map[string]any{"name": src.Name},
 		"status":     status,
 	}}
-	if err := r.Client.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldManager), client.ForceOwnership); err != nil {
+	err = applyStatusTo(ctx, r.Client, u, src.UID, src.ResourceVersion, FieldManager)
+	if errors.Is(err, errGone) {
+		logf.FromContext(ctx).V(1).Info("Not writing the status of a source that is gone", "source", src.Name, "reason", err.Error())
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("writing the status of FeedbackSource %s: %w", src.Name, err)
 	}
 	return nil
@@ -425,12 +444,31 @@ func truncate(s string, n int) string {
 
 func utf8RuneStart(b byte) bool { return b&0xC0 != 0x80 }
 
+// RequestSweep asks for a sweep of the named source as soon as the one
+// running, if any, finishes. Requests for a source that is already waiting
+// to be swept are merged. It needs SetupWithManager first.
+func (r *SourceReconciler) RequestSweep(ctx context.Context, name string) error {
+	if r.sweeps == nil {
+		return errors.New("the sweep isn't set up")
+	}
+	ev := event.TypedGenericEvent[*v1.FeedbackSource]{Object: &v1.FeedbackSource{ObjectMeta: metav1.ObjectMeta{Name: name}}}
+	select {
+	case r.sweeps <- ev:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // SetupWithManager sweeps each FeedbackSource when it is created or its spec
-// changes, and then every Interval. Sources are swept one at a time.
+// changes, when RequestSweep asks, and then every Interval. Sources are
+// swept one at a time.
 func (r *SourceReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.sweeps = make(chan event.TypedGenericEvent[*v1.FeedbackSource], 16)
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("feedback-source-sweep").
 		For(&v1.FeedbackSource{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		WatchesRawSource(source.Channel(r.sweeps, &handler.TypedEnqueueRequestForObject[*v1.FeedbackSource]{})).
 		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
 		Complete(r)
 }

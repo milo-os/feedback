@@ -387,3 +387,39 @@ fragment projectItemFields on ProjectV2Item {
 	}
 	return out, nil
 }
+
+// IssueRef is where an issue lives.
+type IssueRef struct {
+	Org    string
+	Repo   string
+	Number int32
+}
+
+// IssueByNodeID finds the issue with a GraphQL node ID, as a project item
+// webhook names its content. It returns ErrNotFound when there is no such
+// node, it isn't an issue, or the installation can't see it.
+func (c *Client) IssueByNodeID(ctx context.Context, id string) (*IssueRef, error) {
+	const q = `query($id: ID!) {
+  node(id: $id) { ... on Issue { number repository { name owner { login } } } }
+}`
+	var out struct {
+		Node *struct {
+			Number     int32 `json:"number"`
+			Repository *struct {
+				Name  string `json:"name"`
+				Owner struct {
+					Login string `json:"login"`
+				} `json:"owner"`
+			} `json:"repository"`
+		} `json:"node"`
+	}
+	err := c.query(ctx, q, map[string]any{"id": id}, &out)
+	errs, isErrs := errors.AsType[Errors](err)
+	if gone := isErrs && errs.notFound(); err != nil && !gone {
+		return nil, err
+	}
+	if out.Node == nil || out.Node.Repository == nil || out.Node.Number == 0 {
+		return nil, ErrNotFound
+	}
+	return &IssueRef{Org: out.Node.Repository.Owner.Login, Repo: out.Node.Repository.Name, Number: out.Node.Number}, nil
+}

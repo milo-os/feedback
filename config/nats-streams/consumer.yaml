@@ -1,0 +1,19 @@
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
+  name: feedback-sync
+spec:
+  streamName: FEEDBACK_GITHUB
+  durableName: feedback-sync
+  filterSubject: feedback.github.>
+  deliverPolicy: all
+  ackPolicy: explicit
+  # Above feedback-sync's limit on handling one event (DefaultEventTimeout,
+  # 90s). It also sends progress for events it holds, so queued ones aren't
+  # redelivered while they wait.
+  ackWait: 2m
+  # A failed event is redelivered with a growing delay; after the last try
+  # the next sweep syncs its item.
+  maxDeliver: 8
+  maxAckPending: 256
+  replayPolicy: instant

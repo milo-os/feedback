@@ -1,0 +1,24 @@
+# feedback-webhook reads FeedbackSources, to accept webhook deliveries only
+# from the GitHub App installations they name. It authenticates to Milo with
+# a client certificate whose common name is the subject below.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: feedback.miloapis.com:webhook
+rules:
+  - apiGroups: [feedback.miloapis.com]
+    resources: [feedbacksources]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: feedback.miloapis.com:webhook
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: feedback.miloapis.com:webhook
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: system:feedback-webhook@feedback.miloapis.com
