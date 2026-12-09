@@ -78,12 +78,25 @@ func (h *WebhookHandler) Handle(ctx context.Context, ev *ghwebhook.Event) (Outco
 			if err == nil && releaseMayChange(ev, res) {
 				err = h.syncRelease(ctx, src, ev.Repo, ev.Milestone)
 			}
+			if err == nil && ev.Name == "issues" {
+				var synced bool
+				if synced, err = h.syncParents(ctx, github.IssueRef{Org: ev.Org, Repo: ev.Repo, Number: ev.Number}); synced {
+					outcome = OutcomeSynced
+				}
+			}
 		}
 	case ghwebhook.KindProjectItem:
 		var ref *github.IssueRef
 		if ref, err = h.findIssue(ctx, ev); ref != nil {
 			if src, err = h.source(ctx, ref.Org); src != nil {
 				outcome, _, err = h.syncIssue(ctx, src, ref.Repo, ref.Number)
+				// A sub-issue's project Status can pick up its parent.
+				if err == nil {
+					var synced bool
+					if synced, err = h.syncParents(ctx, *ref); synced {
+						outcome = OutcomeSynced
+					}
+				}
 			}
 		}
 	case ghwebhook.KindMilestone:
@@ -229,6 +242,33 @@ func (h *WebhookHandler) syncIssue(ctx context.Context, src *v1.FeedbackSource, 
 	syncedPosts.WithLabelValues(src.Name, string(res)).Inc()
 	logf.FromContext(ctx).V(1).Info("Synced an issue from a webhook", "source", src.Name, "repo", repo, "number", number, "result", res)
 	return OutcomeSynced, res, nil
+}
+
+// syncParents re-syncs the posts the issue ref is a sub-issue of, after an
+// event about it, so their work items, and so their delivery stage, follow
+// it straight away. Pull requests aren't webhook-driven: the 👍 sweep
+// refreshes them. It reports whether there were any.
+func (h *WebhookHandler) syncParents(ctx context.Context, ref github.IssueRef) (bool, error) {
+	parents, err := h.Syncer.Parents(ctx, ref)
+	if err != nil {
+		return false, err
+	}
+	var errs []error
+	for _, p := range parents {
+		src, err := h.source(ctx, p.Status.GitHub.Org)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if src == nil {
+			continue
+		}
+		logf.FromContext(ctx).V(1).Info("Re-syncing the post a sub-issue belongs to", "post", p.Name, "subIssue", issueRefName(ref))
+		if _, _, err := h.syncIssue(ctx, src, p.Status.GitHub.Repository, p.Status.GitHub.Number); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return len(parents) > 0, errors.Join(errs...)
 }
 
 // findIssue finds the issue a project item event is about. The project's

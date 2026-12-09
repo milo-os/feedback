@@ -215,6 +215,9 @@ spec:
                         format: int32
                         type: integer
                       items:
+                        description: |-
+                          Items are the post's sub-issues, in GitHub's order, then the pull
+                          requests that close the post itself.
                         items:
                           description: WorkItem is a sub-issue or linked pull request.
                           properties:
@@ -222,15 +225,19 @@ spec:
                               description: Kind is "issue" or "pullRequest".
                               type: string
                             pullRequests:
-                              description: PullRequests are the pull requests that
-                                close this issue.
+                              description: |-
+                                PullRequests are the open and merged pull requests that close this
+                                issue.
                               items:
                                 description: PullRequestRef is a pull request linked
                                   to a work item.
                                 properties:
                                   ref:
+                                    description: Ref is "<org>/<repo>#<number>", in
+                                      lower case.
                                     type: string
                                   state:
+                                    description: State is "open" or "merged".
                                     type: string
                                 required:
                                 - ref
@@ -239,10 +246,25 @@ spec:
                               type: array
                               x-kubernetes-list-type: atomic
                             ref:
-                              description: Ref is "<org>/<repo>#<number>".
+                              description: Ref is "<org>/<repo>#<number>", in lower
+                                case.
                               type: string
                             state:
                               description: State is "open", "closed" or "merged".
+                              type: string
+                            status:
+                              description: |-
+                                Status is a sub-issue's status, mapped from its Status on the
+                                source's project and its state as a post's is. Pull requests have
+                                none.
+                              enum:
+                              - none
+                              - backlog
+                              - planning
+                              - on-deck
+                              - in-progress
+                              - shipped
+                              - closed
                               type: string
                             title:
                               type: string
@@ -275,10 +297,19 @@ spec:
                           type: object
                         type: array
                         x-kubernetes-list-type: atomic
+                      synced:
+                        description: |-
+                          Synced is set once feedback-sync has read the post's work, even when
+                          there is none. Until then the operator doesn't work out an open
+                          post's stage: its first look records the stage without announcing
+                          it, and would miss work sync hadn't written yet.
+                        type: boolean
                       total:
                         description: |-
                           Total and Done count sub-issues when there are any, otherwise linked
-                          pull requests.
+                          pull requests. A sub-issue closed as not planned and a pull request
+                          closed without merging aren't counted. A sub-issue is done when its
+                          status is shipped, and a pull request when it is merged.
                         format: int32
                         type: integer
                     type: object

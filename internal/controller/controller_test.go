@@ -267,11 +267,13 @@ func TestReconcilers(t *testing.T) {
 			}
 			return nil
 		})
-		// Past the retention period, a touch re-queues it and it goes.
+		// Past the retention period, a touch re-queues it and it goes. A
+		// reconcile already queued, as for the annotation's own write, can
+		// delete it before the touch, which then finds it gone.
 		now.Set(time.Now().Add(OrphanRetention + time.Hour))
 		patch := client.MergeFrom(v.DeepCopy())
 		v.Labels = map[string]string{"touch": "1"}
-		if err := c.Patch(ctx, v, patch); err != nil {
+		if err := c.Patch(ctx, v, patch); err != nil && !apierrors.IsNotFound(err) {
 			t.Fatal(err)
 		}
 		eventually(t, "orphan deleted", func() error {

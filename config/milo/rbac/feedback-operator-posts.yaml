@@ -1,0 +1,45 @@
+# feedback-operator may patch posts only to apply their
+# feedback.miloapis.com/stage label (DeliveryReconciler.applyStageLabel).
+# RBAC can't narrow patch to one label, so this policy refuses any change it
+# makes to a post's spec or to its other labels. Its writes to posts/status
+# are a subresource, which the policy doesn't match.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: operator-posts.feedback.miloapis.com
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["feedback.miloapis.com"]
+        apiVersions: ["*"]
+        operations: ["UPDATE"]
+        resources: ["posts"]
+  matchConditions:
+    - name: feedback-operator
+      expression: "request.userInfo.username == 'system:feedback-operator@feedback.miloapis.com'"
+  variables:
+    - name: stage
+      expression: "'feedback.miloapis.com/stage'"
+  validations:
+    - expression: >-
+        has(object.spec) == has(oldObject.spec) &&
+        (!has(object.spec) || object.spec == oldObject.spec)
+      message: feedback-operator may not change a post's spec.
+      reason: Forbidden
+    - expression: >-
+        (!has(object.metadata.labels) || object.metadata.labels.all(k, k == variables.stage ||
+          (has(oldObject.metadata.labels) && k in oldObject.metadata.labels &&
+           oldObject.metadata.labels[k] == object.metadata.labels[k]))) &&
+        (!has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k, k == variables.stage ||
+          (has(object.metadata.labels) && k in object.metadata.labels)))
+      message: feedback-operator may only change a post's feedback.miloapis.com/stage label.
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: operator-posts.feedback.miloapis.com
+spec:
+  policyName: operator-posts.feedback.miloapis.com
+  validationActions: ["Deny"]

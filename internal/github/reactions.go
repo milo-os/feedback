@@ -28,6 +28,9 @@ type IssueSummary struct {
 	LabelCount int
 	// ThumbsUp is how many 👍 reactions the issue has.
 	ThumbsUp int
+	// SubIssues and PullRequests are as for Issue.
+	SubIssues    int
+	PullRequests int
 }
 
 // summaryLabels is how many labels IssueSummaries reads per issue. More
@@ -70,6 +73,8 @@ fragment summary on Issue {
   repository { name visibility owner { login } }
   labels(first: ` + strconv.Itoa(summaryLabels) + `) { totalCount nodes { name } }
   reactions(content: THUMBS_UP) { totalCount }
+  subIssuesSummary { total }
+  closedByPullRequestsReferences(first: 1, includeClosedPrs: true) { totalCount }
 }`
 	var resp map[string]*struct {
 		Issue *struct {
@@ -93,6 +98,12 @@ fragment summary on Issue {
 			Reactions struct {
 				TotalCount int `json:"totalCount"`
 			} `json:"reactions"`
+			SubIssuesSummary struct {
+				Total int `json:"total"`
+			} `json:"subIssuesSummary"`
+			ClosedBy struct {
+				TotalCount int `json:"totalCount"`
+			} `json:"closedByPullRequestsReferences"`
 		} `json:"issue"`
 	}
 	err := c.query(ctx, q, vars, &resp)
@@ -112,13 +123,15 @@ fragment summary on Issue {
 		}
 		is := r.Issue
 		sum := &IssueSummary{
-			ID:         is.ID,
-			Ref:        IssueRef{Org: is.Repository.Owner.Login, Repo: is.Repository.Name, Number: is.Number},
-			State:      strings.ToLower(is.State),
-			UpdatedAt:  is.UpdatedAt,
-			Visibility: strings.ToLower(is.Repository.Visibility),
-			LabelCount: is.Labels.TotalCount,
-			ThumbsUp:   is.Reactions.TotalCount,
+			ID:           is.ID,
+			Ref:          IssueRef{Org: is.Repository.Owner.Login, Repo: is.Repository.Name, Number: is.Number},
+			State:        strings.ToLower(is.State),
+			UpdatedAt:    is.UpdatedAt,
+			Visibility:   strings.ToLower(is.Repository.Visibility),
+			LabelCount:   is.Labels.TotalCount,
+			ThumbsUp:     is.Reactions.TotalCount,
+			SubIssues:    is.SubIssuesSummary.Total,
+			PullRequests: is.ClosedBy.TotalCount,
 		}
 		for _, l := range is.Labels.Nodes {
 			sum.Labels = append(sum.Labels, l.Name)

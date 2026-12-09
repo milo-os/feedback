@@ -5,6 +5,7 @@ kind: Component
 
 resources:
   - feedback-operator.yaml
+  - feedback-operator-posts.yaml
   - feedback-sync.yaml
   - feedback-uploads.yaml
   - feedback-webhook.yaml

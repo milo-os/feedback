@@ -285,6 +285,8 @@ func issueJSON(n int, created time.Time) map[string]any {
 			map[string]any{"project": map[string]any{"number": 22, "owner": map[string]any{"login": "datum-cloud"}}, "status": map[string]any{"name": "Done"}},
 			map[string]any{"project": map[string]any{"number": 60, "owner": map[string]any{"login": "datum-cloud"}}, "status": nil},
 		}},
+		"subIssuesSummary":               map[string]any{"total": 3},
+		"closedByPullRequestsReferences": map[string]any{"totalCount": 1},
 	}
 }
 
@@ -320,7 +322,8 @@ func TestIssue(t *testing.T) {
 	}
 	if is.ID != "I_912" || is.Org != "datum-cloud" || is.Repo != "enhancements" || is.Number != 912 ||
 		is.State != "closed" || is.StateReason != "not_planned" || is.Visibility != "public" ||
-		is.IssueType != "Enhancement" || !is.CreatedAt.Equal(created) || len(is.Labels) != 2 {
+		is.IssueType != "Enhancement" || !is.CreatedAt.Equal(created) || len(is.Labels) != 2 ||
+		is.SubIssues != 3 || is.PullRequests != 1 {
 		t.Errorf("Issue() = %+v", is)
 	}
 	if len(is.ProjectItems) != 2 || is.ProjectItems[0] != (ProjectItem{Owner: "datum-cloud", Number: 22, Status: "Done"}) ||
@@ -341,6 +344,32 @@ func TestIssue(t *testing.T) {
 	}
 	if app.Client(7) != c {
 		t.Error("Client() should return the same client for an installation")
+	}
+	// Without pull request read permission, the issue is read without its
+	// closing pull requests.
+	f.graphql = func(w http.ResponseWriter, q string, vars map[string]any) {
+		is := issueJSON(912, created)
+		is["closedByPullRequestsReferences"] = nil
+		respond(w, map[string]any{
+			"data":   map[string]any{"repository": map[string]any{"issue": is}},
+			"errors": []any{map[string]any{"type": "FORBIDDEN", "path": []any{"repository", "issue", "closedByPullRequestsReferences"}, "message": "Resource not accessible by integration"}},
+		})
+	}
+	if is, err := c.Issue(ctx, "datum-cloud", "enhancements", 912, ""); err != nil || is.PullRequests != 0 || is.SubIssues != 3 {
+		t.Errorf("Issue() without pull request access = %+v, %v; want it without pull requests", is, err)
+	}
+	// Any other error about them fails the read, rather than reading as no
+	// pull requests.
+	f.graphql = func(w http.ResponseWriter, q string, vars map[string]any) {
+		is := issueJSON(912, created)
+		is["closedByPullRequestsReferences"] = nil
+		respond(w, map[string]any{
+			"data":   map[string]any{"repository": map[string]any{"issue": is}},
+			"errors": []any{map[string]any{"type": "SERVICE_UNAVAILABLE", "path": []any{"repository", "issue", "closedByPullRequestsReferences"}, "message": "try again"}},
+		})
+	}
+	if is, err := c.Issue(ctx, "datum-cloud", "enhancements", 912, ""); err == nil {
+		t.Errorf("Issue() with a pull request read timing out = %+v, want an error", is)
 	}
 }
 
@@ -865,5 +894,127 @@ func TestThumbsUp(t *testing.T) {
 	}
 	if _, err := app.Client(7).ThumbsUp(context.Background(), "datum-cloud", "gone", 1); !errors.Is(err, ErrNotFound) {
 		t.Errorf("ThumbsUp(gone) = %v, want ErrNotFound", err)
+	}
+}
+
+func TestWork(t *testing.T) {
+	f, app := newFake(t)
+	repo := func(org, name, vis string) map[string]any {
+		return map[string]any{"name": name, "visibility": vis, "owner": map[string]any{"login": org}}
+	}
+	pr := func(org, name string, n int, state, vis string) map[string]any {
+		return map[string]any{"number": n, "url": fmt.Sprintf("https://github.com/%s/%s/pull/%d", org, name, n), "title": "PR", "state": state, "repository": repo(org, name, vis)}
+	}
+	f.graphql = func(w http.ResponseWriter, q string, vars map[string]any) {
+		if vars["subIssues"] != (vars["number"] != float64(3)) {
+			t.Errorf("subIssues = %v for issue %v", vars["subIssues"], vars["number"])
+		}
+		for _, want := range []string{"subIssues(first: 50) @include(if: $subIssues)", "closedByPullRequestsReferences(first: 10, includeClosedPrs: true)"} {
+			if !strings.Contains(q, want) {
+				t.Errorf("query doesn't ask for %s: %s", want, q)
+			}
+		}
+		switch vars["number"] {
+		case float64(912):
+			respond(w, map[string]any{
+				"data": map[string]any{"repository": map[string]any{"issue": map[string]any{
+					"number": 912, "url": "https://github.com/datum-cloud/enhancements/issues/912",
+					"repository":                     repo("datum-cloud", "enhancements", "PUBLIC"),
+					"closedByPullRequestsReferences": map[string]any{"totalCount": 1, "nodes": []any{pr("datum-cloud", "enhancements", 950, "MERGED", "PUBLIC")}},
+					"subIssues": map[string]any{"totalCount": 3, "nodes": []any{
+						map[string]any{
+							"id": "I_311", "number": 311, "url": "https://github.com/datum-cloud/compute/issues/311", "title": "BMC inventory API",
+							"state": "OPEN", "stateReason": nil, "repository": repo("datum-cloud", "compute", "PUBLIC"),
+							"projectItems": map[string]any{"nodes": []any{
+								map[string]any{"project": map[string]any{"number": 22, "owner": map[string]any{"login": "datum-cloud"}}, "status": map[string]any{"name": "In progress"}},
+							}},
+							"closedByPullRequestsReferences": map[string]any{"totalCount": 2, "nodes": []any{
+								pr("datum-cloud", "compute", 318, "OPEN", "PUBLIC"), nil,
+							}},
+						},
+						nil,
+						map[string]any{
+							"id": "I_7", "number": 7, "url": "https://github.com/milo-os/secret/issues/7", "title": "Hidden",
+							"state": "CLOSED", "stateReason": "COMPLETED", "repository": repo("milo-os", "secret", "PRIVATE"),
+							"projectItems": map[string]any{"nodes": []any{}}, "closedByPullRequestsReferences": map[string]any{"nodes": []any{}},
+						},
+					}},
+				}}},
+				"errors": []any{
+					map[string]any{"type": "FORBIDDEN", "path": []any{"repository", "issue", "subIssues", "nodes", 1}, "message": "Resource not accessible by integration"},
+					map[string]any{"type": "FORBIDDEN", "path": []any{"repository", "issue", "subIssues", "nodes", 0, "closedByPullRequestsReferences", "nodes", 1}, "message": "Resource not accessible by integration"},
+				},
+			})
+		case float64(1):
+			respond(w, map[string]any{"data": map[string]any{"repository": map[string]any{"issue": nil}},
+				"errors": []any{map[string]any{"type": "NOT_FOUND", "path": []any{"repository", "issue"}, "message": "Could not resolve to an Issue"}}})
+		case float64(4), float64(5):
+			// A sub-issue or a closing pull request GitHub failed to
+			// answer for, rather than refused.
+			path := []any{"repository", "issue", "subIssues", "nodes", 0}
+			if vars["number"] == float64(5) {
+				path = []any{"repository", "issue", "closedByPullRequestsReferences", "nodes", 0}
+			}
+			respond(w, map[string]any{
+				"data": map[string]any{"repository": map[string]any{"issue": map[string]any{
+					"number": 4, "repository": repo("datum-cloud", "enhancements", "PUBLIC"),
+					"closedByPullRequestsReferences": map[string]any{"totalCount": 1, "nodes": []any{nil}},
+					"subIssues":                      map[string]any{"totalCount": 1, "nodes": []any{nil}},
+				}}},
+				"errors": []any{map[string]any{"type": "SERVICE_UNAVAILABLE", "path": path, "message": "try again"}},
+			})
+		case float64(3):
+			respond(w, map[string]any{"data": map[string]any{"repository": map[string]any{"issue": map[string]any{
+				"number": 3, "repository": repo("datum-cloud", "enhancements", "PUBLIC"),
+				"closedByPullRequestsReferences": map[string]any{"totalCount": 0, "nodes": []any{}},
+			}}}})
+		default:
+			// An error about a whole list: an empty list would read as no
+			// work.
+			respond(w, map[string]any{
+				"data": map[string]any{"repository": map[string]any{"issue": map[string]any{
+					"number": 2, "repository": repo("datum-cloud", "enhancements", "PUBLIC"), "subIssues": nil,
+				}}},
+				"errors": []any{map[string]any{"type": "SERVICE_UNAVAILABLE", "path": []any{"repository", "issue", "subIssues"}, "message": "try again"}},
+			})
+		}
+	}
+	ctx := context.Background()
+	c := app.Client(7)
+	w, err := c.Work(ctx, "datum-cloud", "enhancements", 912, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := &Work{
+		Ref: IssueRef{Org: "datum-cloud", Repo: "enhancements", Number: 912},
+		SubIssues: []SubIssue{{
+			ID: "I_311", Ref: IssueRef{Org: "datum-cloud", Repo: "compute", Number: 311},
+			URL: "https://github.com/datum-cloud/compute/issues/311", Title: "BMC inventory API",
+			State: "open", Visibility: "public",
+			ProjectItems: []ProjectItem{{Owner: "datum-cloud", Number: 22, Status: "In progress"}},
+			PullRequests: []PullRequest{{Ref: IssueRef{Org: "datum-cloud", Repo: "compute", Number: 318}, URL: "https://github.com/datum-cloud/compute/pull/318", Title: "PR", State: "open", Visibility: "public"}},
+		}, {
+			ID: "I_7", Ref: IssueRef{Org: "milo-os", Repo: "secret", Number: 7},
+			URL: "https://github.com/milo-os/secret/issues/7", Title: "Hidden",
+			State: "closed", StateReason: "completed", Visibility: "private",
+		}},
+		PullRequests: []PullRequest{{Ref: IssueRef{Org: "datum-cloud", Repo: "enhancements", Number: 950}, URL: "https://github.com/datum-cloud/enhancements/pull/950", Title: "PR", State: "merged", Visibility: "public"}},
+	}
+	if !reflect.DeepEqual(w, want) {
+		t.Errorf("Work() =\n%+v\nwant\n%+v", w, want)
+	}
+	if _, err := c.Work(ctx, "datum-cloud", "enhancements", 1, "", true); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Work(1) error = %v, want ErrNotFound", err)
+	}
+	if w, err := c.Work(ctx, "datum-cloud", "enhancements", 3, "", false); err != nil || w.Ref.Number != 3 || len(w.SubIssues) != 0 {
+		t.Errorf("Work(3) = %+v, %v; want no work", w, err)
+	}
+	if _, err := c.Work(ctx, "datum-cloud", "enhancements", 2, "", true); err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("Work(2) error = %v, want an error that isn't ErrNotFound", err)
+	}
+	for _, n := range []int32{4, 5} {
+		if w, err := c.Work(ctx, "datum-cloud", "enhancements", n, "", true); err == nil {
+			t.Errorf("Work(%d) = %+v, want an error: leaving the item out would change the totals", n, w)
+		}
 	}
 }

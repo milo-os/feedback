@@ -29,7 +29,10 @@ datum-cloud/enhancements#943.
   Every reconcile step must be idempotent and keyed on deterministic names.
 - GitHub-derived fields live in `status` and are written only by
   `feedback-sync`. The operator owns post `votes`, `delivery` and
-  `conditions`; all use server-side apply with their own field manager.
+  `conditions`, except the GitHub parts of them: `votes.github` and
+  `githubReactions` (`feedback-sync-reactions`) and `delivery.work`'s
+  `synced`, `total`, `done` and `items` (`feedback-sync-work`). All use server-side
+  apply with their own field manager.
   Never apply two of them with the same manager: an apply drops fields its
   manager applied before and left out. Staff can only patch
   `spec.hidden` on posts.

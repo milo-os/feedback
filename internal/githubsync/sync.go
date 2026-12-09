@@ -79,6 +79,10 @@ type GitHub interface {
 	// the installation, in the order of refs. A repository GitHub didn't
 	// return is nil.
 	Repositories(ctx context.Context, installationID int64, refs []github.RepositoryRef) ([]*github.Repository, error)
+	// Work reads an issue's sub-issues, when subIssues is set, and the
+	// pull requests that close it, through the installation. It returns
+	// github.ErrNotFound as Issue does.
+	Work(ctx context.Context, installationID int64, owner, repo string, number int32, statusField string, subIssues bool) (*github.Work, error)
 }
 
 // App adapts a github.App to GitHub.
@@ -141,6 +145,11 @@ func (a App) DiscussionCategory(ctx context.Context, installationID int64, owner
 // Repositories implements GitHub.
 func (a App) Repositories(ctx context.Context, installationID int64, refs []github.RepositoryRef) ([]*github.Repository, error) {
 	return a.Client(installationID).Repositories(ctx, refs)
+}
+
+// Work implements GitHub.
+func (a App) Work(ctx context.Context, installationID int64, owner, repo string, number int32, statusField string, subIssues bool) (*github.Work, error) {
+	return a.Client(installationID).Work(ctx, owner, repo, number, statusField, subIssues)
 }
 
 // RateLimit implements GitHub.
@@ -478,7 +487,7 @@ func (s *Syncer) write(ctx context.Context, src *v1.FeedbackSource, is *github.I
 	}
 	want := Desired(&src.Spec, is)
 	if !exists {
-		return s.create(ctx, name, want)
+		return s.createWithWork(ctx, src, name, is, want)
 	}
 	if post.DeletionTimestamp != nil {
 		return "", fmt.Errorf("post %s is being deleted; it is created again on the next sync", name)
@@ -492,9 +501,21 @@ func (s *Syncer) write(ctx context.Context, src *v1.FeedbackSource, is *github.I
 			logf.FromContext(ctx).V(1).Info("Reading the issue of a post that is gone before creating it", "post", name)
 			return s.syncIssue(ctx, src, is.Repo, is.Number)
 		}
-		return s.create(ctx, name, want)
+		return s.createWithWork(ctx, src, name, is, want)
 	}
-	return res, err
+	if err != nil {
+		return "", err
+	}
+	return s.withWork(ctx, src, name, is, workOf(&post.Status), res)
+}
+
+// createWithWork creates a post, then syncs the work behind it.
+func (s *Syncer) createWithWork(ctx context.Context, src *v1.FeedbackSource, name string, is *github.Issue, want DesiredPost) (Result, error) {
+	res, err := s.create(ctx, name, want)
+	if err != nil {
+		return "", err
+	}
+	return s.withWork(ctx, src, name, is, SyncedWork{}, res)
 }
 
 // update applies labels and status to post where they differ from them,

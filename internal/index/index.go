@@ -21,6 +21,14 @@ const (
 	FromSubmission = "metadata.annotations.fromSubmission"
 	// MergedInto indexes posts by status.mergedInto.
 	MergedInto = "status.mergedInto"
+	// Posts indexes releases and changelog entries by the posts in
+	// status.posts.
+	Posts = "status.posts"
+	// IssueRefs indexes changelog entries by status.issueRefs.
+	IssueRefs = "status.issueRefs"
+	// WorkItem indexes posts by the refs of their work items and of the
+	// pull requests that close them (status.delivery.work.items).
+	WorkItem = "status.delivery.work.items.ref"
 )
 
 // Add registers every index with mgr. Call it once, before mgr starts.
@@ -39,6 +47,23 @@ func Add(ctx context.Context, mgr manager.Manager) error {
 				return []string{into}
 			}
 			return nil
+		}},
+		{&v1.Release{}, Posts, func(o client.Object) []string { return o.(*v1.Release).Status.Posts }},
+		{&v1.ChangelogEntry{}, Posts, func(o client.Object) []string { return o.(*v1.ChangelogEntry).Status.Posts }},
+		{&v1.ChangelogEntry{}, IssueRefs, func(o client.Object) []string { return o.(*v1.ChangelogEntry).Status.IssueRefs }},
+		{&v1.Post{}, WorkItem, func(o client.Object) []string {
+			d := o.(*v1.Post).Status.Delivery
+			if d == nil || d.Work == nil {
+				return nil
+			}
+			var refs []string
+			for _, it := range d.Work.Items {
+				refs = append(refs, it.Ref)
+				for _, pr := range it.PullRequests {
+					refs = append(refs, pr.Ref)
+				}
+			}
+			return refs
 		}},
 		{&v1.Post{}, FromSubmission, func(o client.Object) []string {
 			if s := o.GetAnnotations()[v1.FromSubmissionAnnotation]; s != "" {

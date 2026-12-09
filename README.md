@@ -63,6 +63,12 @@ decided on a `SubmissionReview`.
 - **`post-votes` reconciler.** It counts a post's votes from the cache (indexed by `spec.postRef.name`) and applies `status.votes.{total,datum,linked,trendingScore}` with server-side apply as `feedback-operator`. `github` and `githubReactions` belong to feedback-sync's 👍 sweep (`feedback-sync-reactions`). `total = datum + github - linked`, where `linked` counts people whose 👍 comes from the GitHub account linked to their vote. Posts with a trending score are re-tallied hourly as votes age.
 - **`merge` reconciler.** When `status.mergedInto` is set, it gives each voter and follower the same on the target post, unless they already have one, and deletes the old one.
 
+## Delivery
+
+- **`post-delivery` reconciler.** It works out each post's `status.delivery.stage`, the highest whose condition holds: `closed` when the issue was closed as not planned; `released` when its status is `shipped`, a `Release` it is on has shipped, or a `ChangelogEntry` links it; `picked-up` when its status is `in-progress` or a work item is in progress (a sub-issue in progress or shipped, or with an open closing pull request, or an open or merged pull request closing the post); `planned` for `planning` and `on-deck`; otherwise `requested`. Work items come from feedback-sync (`feedback-sync-work`), and are public only. Releases and changelog entries are found through cache indexes on `status.posts` and `status.issueRefs`, and posts through one on their work item refs, so a release shipping or an entry being published re-derives the posts it links.
+- **History and the label.** Each stage change is added to `history` with what caused it (at most 50 kept), and the `feedback.miloapis.com/stage` label follows the stage. Both, `highestNotified` and `work.partShipped` are applied as `feedback-operator-delivery`; the status apply carries the resourceVersion the stage was worked out from, and the label apply the post's UID, so neither lands on a newer or recreated post. RBAC can't narrow the operator's `patch` on posts to that label, so a `ValidatingAdmissionPolicy` (`config/milo/rbac/feedback-operator-posts.yaml`) refuses any change it makes to a post's spec or other labels.
+- **Announcing.** When the stage passes `highestNotified`, it moves up, and `picked-up` or `released` is added to the `FeedbackDigest` of every follower (`planned` never is). A stage going backwards shows in `history` and is announced only when it passes `highestNotified` again. `closed` is announced once, even from `released`, and nothing is announced after it. A changelog entry linking a work item but not the post is recorded in `work.partShipped` once, and announced as `part-shipped` unless the post is released or closed. A post's first stage and part-shipped entries are recorded without being announced, so the posts that existed before delivery tracking don't tell their followers about the past; that first look at an open post waits until feedback-sync has marked its work `synced`, so work it already had isn't announced when it arrives. Nothing is announced while a post is hidden, since followers can't open it, but its stage and `highestNotified` still move. A part-shipped line never replaces a stage line for the same post waiting in a digest. Followers are told before `highestNotified` moves; a digest holds one line per post, so telling them twice after a failure is harmless. Users with `digestEmails: false` in their `FeedbackProfile` are skipped. Merged posts are left alone: their follows moved to the post they were merged into.
+
 ## Submissions
 
 - **Admission** (`submission` webhook): the sender's email must be verified, and each user can send at most `--submission-limit` (default 5) per `--submission-window` (default 10 minutes), counted from the cache. A `Merged` review decision must name a post that exists, isn't hidden and isn't merged (`submissionreview` webhook).
@@ -107,7 +113,9 @@ one per org: a sweep treats every post of its org as its own.
     or not returned are re-synced through `SyncIssue`, which removes or
     moves them, since none of those changes moves an issue's update time.
     If a repository GitHub didn't return had posts that were then removed,
-    a full sweep follows to find their issues wherever they went.
+    a full sweep follows to find their issues wherever they went. Posts
+    with work items in a repository that changed are re-synced the same
+    way, which drops work that is no longer public.
   - **Full**, every `--full-sweep-interval` (24 hours), when the source is
     created or its spec changes, when a webhook asks for one, and when the
     `feedback.miloapis.com/resync-requested-at` annotation gets a new
@@ -132,7 +140,9 @@ one per org: a sweep treats every post of its org as its own.
     `feedback-sync-reactions`. Posts planned or picked up (`planning`,
     `on-deck`, `in-progress`) have their project Status read too, since a
     Status change doesn't move the issue's update time, and are re-synced
-    when it maps to another state.
+    when it maps to another state. Their work items are read again too,
+    since pull requests aren't webhook-driven, as are those of any open
+    post whose issue gained or lost sub-issues or closing pull requests.
 
   To resync a source now:
 
@@ -160,6 +170,29 @@ one per org: a sweep treats every post of its org as its own.
   deleted; the operator keeps its votes for 30 days. A transferred issue's
   old post is closed and marked merged into the post for its new location,
   so the operator moves its votes and follows there.
+- **Work items.** After a post is written, the work behind its issue is
+  read when the issue has sub-issues or closing pull requests (counted in
+  the same read as the issue), or the post has work to remove: its
+  sub-issues, one level deep and in any repository, each with its status
+  mapped like a post's and its open and merged closing pull requests,
+  then the open and merged pull requests that close the post itself.
+  Sub-issues are read only when there are some, since they are most of
+  the query's cost. Only public work is kept: an issue or pull request in
+  a private or internal repository isn't listed, counted or named. GitHub
+  refusing a sub-issue or pull request (no permission, or a repository
+  the installation can't see) leaves it out; any other error about one,
+  such as a timeout, fails the read, so a post's totals don't drop and
+  move its stage back.
+  `status.delivery.work` gets `synced: true`, even when there is no work,
+  so the operator can tell no work from work not read yet; `items` (refs
+  as `<org>/<repo>#<number>` in lower case); and `total` and `done`, counting sub-issues when there are
+  any (not those closed as not planned; done when shipped) and otherwise
+  pull requests (done when merged). They are applied as
+  `feedback-sync-work`, which owns nothing else; the operator owns the
+  rest of `status.delivery` and works out the stage from them. An
+  `issues` or project item event for an issue that a post lists as a
+  sub-issue re-syncs that post, found by scanning the post cache, so a
+  sub-issue's progress reaches its parent straight away.
 - **Releases.** Each milestone in the source's `milestones.repository`
   becomes a `Release` named `<org>.<repo>.<milestone number>`, which stays
   the same when the milestone is renamed. Its status has the title; a
