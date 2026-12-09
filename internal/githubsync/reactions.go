@@ -66,7 +66,7 @@ func (r *SourceReconciler) SweepReactions(ctx context.Context, src *v1.FeedbackS
 	}
 
 	var itemErrs []error
-	resync := make([]bool, len(posts))
+	resync, resyncFailed := make([]bool, len(posts)), make([]bool, len(posts))
 	var reacted, planned []int
 	for i, p := range posts {
 		s := sums[i]
@@ -79,7 +79,9 @@ func (r *SourceReconciler) SweepReactions(ctx context.Context, src *v1.FeedbackS
 				continue
 			}
 		}
-		if int32(s.ThumbsUp) != p.Status.Votes.GitHub {
+		// Reactors' logins go on a post everyone can read, so only while
+		// the issue is public. When it isn't, the re-sync removes the post.
+		if s.Visibility == "public" && int32(s.ThumbsUp) != p.Status.Votes.GitHub {
 			reacted = append(reacted, i)
 		}
 		if gh.Project != nil && !resync[i] && inDelivery(p) {
@@ -124,6 +126,8 @@ func (r *SourceReconciler) SweepReactions(ctx context.Context, src *v1.FeedbackS
 		if err != nil {
 			count("failed")
 			itemErrs = append(itemErrs, err)
+			// Its reactions wait for the post to be up to date.
+			resyncFailed[i] = true
 			continue
 		}
 		count(res)
@@ -131,6 +135,9 @@ func (r *SourceReconciler) SweepReactions(ctx context.Context, src *v1.FeedbackS
 	}
 
 	for _, i := range reacted {
+		if resyncFailed[i] {
+			continue
+		}
 		_, err := r.Syncer.SyncReactions(ctx, src, posts[i])
 		if _, ok := errors.AsType[*github.RateLimitError](err); ok {
 			return len(posts), err

@@ -92,8 +92,11 @@ one per org: a sweep treats every post of its org as its own.
     lag (`status.sweeps.updatedSince`). It searches the whole org, not just
     the source's issue types and labels, so an issue that lost its label is
     found and its post removed; issues that don't match and have no post
-    are skipped. `updatedSince` always moves on to the sweep's start, and
-    never back before the last full sweep started. Issues a search sweep
+    are skipped. `updatedSince` moves on to the sweep's start, and never
+    back before the last full sweep started, unless GitHub left issues out
+    of the search: then the next incremental sweep searches the same window
+    again, and once that reaches back `--full-sweep-interval` a full sweep
+    runs instead. Issues a search sweep
     failed to sync go on `status.sweeps.retry` (at most 100; the oldest
     are dropped and counted in
     `feedback_sync_retries_dropped_total{source}`, and the next full sweep
@@ -115,14 +118,17 @@ one per org: a sweep treats every post of its org as its own.
     incremental one until a search sweep has finished, or when the last
     one started more than `--full-sweep-interval` ago.
   - **👍**, every `--reactions-sweep-interval` (30 minutes), with a search
-    sweep: it reads the state, update time and 👍 count of each open post's
+    sweep when one is due and on its own otherwise, so a failing 👍 sweep is
+    retried without searching each time: it reads the state, update time and 👍 count of each open post's
     issue, with its repository's name and visibility and its labels, 100
     per query. A post whose issue was updated since its last sync, closed,
     transferred or not returned, whose repository isn't public any more,
     or whose labels differ from the post's (a label renamed or removed
     doesn't move the issue's update time) is re-synced through
     `SyncIssue`. Closed posts' label changes wait for the full sweep. Reactor logins are read only when the count differs from
-    the post's `status.votes.github`, and applied with `githubReactions` as
+    the post's `status.votes.github`, the repository is public, and any
+    re-sync the post needed worked. At most the newest 1000 are kept,
+    since trending weighs the newest most. They are applied with `githubReactions` as
     `feedback-sync-reactions`. Posts planned or picked up (`planning`,
     `on-deck`, `in-progress`) have their project Status read too, since a
     Status change doesn't move the issue's update time, and are re-synced

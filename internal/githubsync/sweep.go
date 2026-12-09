@@ -143,6 +143,9 @@ type ItemsFailedError struct {
 	// Retry are the issues a search sweep failed to sync, for the next
 	// incremental sweep to read again.
 	Retry []v1.RetryIssue
+	// Incomplete means GitHub left issues out of the search, so issues may
+	// have been missed that aren't on Retry.
+	Incomplete bool
 }
 
 func (e *ItemsFailedError) Error() string { return e.Err.Error() }
@@ -196,8 +199,8 @@ type sweepPlan struct {
 }
 
 // plan decides which sweeps are due at now, from the times on the status.
-// A 👍 sweep that is due brings forward an incremental one, so every
-// reconcile that sweeps runs a search.
+// A 👍 sweep runs on its own when no search is due, so a 👍 sweep that keeps
+// failing is retried without searching every time.
 func (r *SourceReconciler) plan(src *v1.FeedbackSource, st *sourceStatus, now time.Time) sweepPlan {
 	sw := v1.SweepStatus{}
 	if st.Sweeps != nil {
@@ -233,7 +236,7 @@ func (r *SourceReconciler) plan(src *v1.FeedbackSource, st *sourceStatus, now ti
 		reactionsAt = sw.LastReactions.CompletedAt.Add(r.reactionsInterval())
 	}
 	p.reactions = !now.Before(reactionsAt)
-	if p.search == "" && (!now.Before(searchAt) || p.reactions) {
+	if p.search == "" && !now.Before(searchAt) {
 		p.search = sweepIncremental
 		if sw.UpdatedSince == nil {
 			p.search, p.why = sweepFull, "no search sweep has finished yet"
@@ -243,7 +246,7 @@ func (r *SourceReconciler) plan(src *v1.FeedbackSource, st *sourceStatus, now ti
 	if sw.LastFull != nil {
 		p.next = minTime(p.next, sw.LastFull.CompletedAt.Add(r.fullInterval()))
 	}
-	if p.search != "" {
+	if p.search != "" || p.reactions {
 		p.next = now
 	}
 	return p
@@ -274,7 +277,7 @@ func (r *SourceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		st, unwritten = u.status, true
 	}
 	p := r.plan(&src, &st, now)
-	if p.search == "" {
+	if p.search == "" && !p.reactions {
 		if unwritten {
 			return r.finish(ctx, &src, st, p.next)
 		}
@@ -289,67 +292,77 @@ func (r *SourceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		st.setReady(&src, metav1.ConditionFalse, v1.FeedbackSourceReasonSyncFailed, truncate(err.Error(), maxMessage))
 		return r.finish(ctx, &src, st, now.Add(r.retry()))
 	}
-	if res, waiting := r.waitIfLow(ctx, &src, st, insts); waiting {
-		return res, nil
-	}
-
-	// The search sweep.
-	start := now
-	var synced int
-	var sweepErr error
-	var since time.Time
-	if p.search == sweepFull {
-		log.Info("Starting a full sweep", "reason", p.why)
-		synced, sweepErr = r.Sweep(ctx, &src)
-	} else {
-		since = incrementalSince(st.Sweeps, r.overlap())
-		synced, sweepErr = r.SweepUpdated(ctx, &src, since, st.Sweeps.Retry)
-	}
-	if ctx.Err() != nil {
-		return ctrl.Result{}, ctx.Err()
-	}
-	countSweep(src.Name, p.search, sweepErr)
-	if rl, ok := errors.AsType[*github.RateLimitError](sweepErr); ok {
-		log.Info("GitHub rate limited the sweep", "kind", p.search, "retryAt", rl.RetryAt, "message", rl.Message, "postsSynced", synced)
-		return r.waitForRateLimit(ctx, &src, st, rl.RetryAt,
-			fmt.Sprintf("GitHub rate limited the sweep: %s; the next sweep starts at %s", truncate(rl.Message, maxMessage/2), rl.RetryAt.UTC().Format(time.RFC3339)))
-	}
-	failed, itemsFailed := errors.AsType[*ItemsFailedError](sweepErr)
-	if sweepErr != nil && !itemsFailed {
-		// Search or listing posts failed, so the sweep didn't get far.
-		log.Error(sweepErr, "Sweep failed", "kind", p.search, "postsSynced", synced)
-		st.setReady(&src, metav1.ConditionFalse, v1.FeedbackSourceReasonSyncFailed, truncate(sweepErr.Error(), maxMessage))
-		return r.finish(ctx, &src, st, r.Syncer.now().Add(r.retry()))
-	}
-	// The sweep finished. Issues that failed are kept to be read again by
-	// the next incremental sweep, not by sweeping the whole source again
-	// now, and don't hold back where it searches from.
-	started := &metav1.Time{Time: start.UTC().Truncate(time.Second)}
-	done := metav1.NewTime(r.Syncer.now().UTC().Truncate(time.Second))
-	st.LastReconcile = &v1.ReconcileStatus{StartedAt: started, CompletedAt: done, PostsSynced: int32(synced)}
-	sw := st.sweeps()
-	sw.UpdatedSince = started
-	sw.Retry = nil
-	if itemsFailed {
-		sw.Retry = r.boundRetries(ctx, src.Name, failed.Retry)
-	}
 	var message string
-	if p.search == sweepFull {
-		sw.LastFull = &v1.ReconcileStatus{StartedAt: started, CompletedAt: done, PostsSynced: int32(synced)}
-		sw.FullGeneration = src.Generation
-		if p.resync != "" {
-			sw.ResyncRequestedAt = p.resync
-		}
-		r.clearRequest(src.Name, p.request)
-		message = fmt.Sprintf("Full sweep: %d posts synced from %s", synced, src.Spec.GitHub.Org)
-	} else {
-		message = fmt.Sprintf("Incremental sweep: %d posts synced from issues updated since %s", synced, since.UTC().Format(time.RFC3339))
-	}
-	log.Info("Swept source", "kind", p.search, "postsSynced", synced, "took", r.Syncer.now().Sub(start).Round(time.Millisecond))
 	var problems []string
-	if itemsFailed {
-		log.Error(sweepErr, "Some issues failed to sync", "kind", p.search, "postsSynced", synced)
-		problems = append(problems, sweepErr.Error())
+	if p.search != "" {
+		if res, waiting := r.waitIfLow(ctx, &src, st, insts); waiting {
+			return res, nil
+		}
+
+		// The search sweep.
+		start := now
+		var synced int
+		var sweepErr error
+		var since time.Time
+		if p.search == sweepFull {
+			log.Info("Starting a full sweep", "reason", p.why)
+			synced, sweepErr = r.Sweep(ctx, &src)
+		} else {
+			since = incrementalSince(st.Sweeps, r.overlap())
+			synced, sweepErr = r.SweepUpdated(ctx, &src, since, st.Sweeps.Retry)
+		}
+		if ctx.Err() != nil {
+			return ctrl.Result{}, ctx.Err()
+		}
+		countSweep(src.Name, p.search, sweepErr)
+		if rl, ok := errors.AsType[*github.RateLimitError](sweepErr); ok {
+			log.Info("GitHub rate limited the sweep", "kind", p.search, "retryAt", rl.RetryAt, "message", rl.Message, "postsSynced", synced)
+			return r.waitForRateLimit(ctx, &src, st, rl.RetryAt,
+				fmt.Sprintf("GitHub rate limited the sweep: %s; the next sweep starts at %s", truncate(rl.Message, maxMessage/2), rl.RetryAt.UTC().Format(time.RFC3339)))
+		}
+		failed, itemsFailed := errors.AsType[*ItemsFailedError](sweepErr)
+		if sweepErr != nil && !itemsFailed {
+			// Search or listing posts failed, so the sweep didn't get far.
+			log.Error(sweepErr, "Sweep failed", "kind", p.search, "postsSynced", synced)
+			st.setReady(&src, metav1.ConditionFalse, v1.FeedbackSourceReasonSyncFailed, truncate(sweepErr.Error(), maxMessage))
+			return r.finish(ctx, &src, st, r.Syncer.now().Add(r.retry()))
+		}
+		// The sweep finished. Issues that failed are kept to be read again by
+		// the next incremental sweep, not by sweeping the whole source again
+		// now, and don't hold back where it searches from. Issues GitHub left
+		// out of an incremental search aren't known, so they do.
+		started := &metav1.Time{Time: start.UTC().Truncate(time.Second)}
+		done := metav1.NewTime(r.Syncer.now().UTC().Truncate(time.Second))
+		st.LastReconcile = &v1.ReconcileStatus{StartedAt: started, CompletedAt: done, PostsSynced: int32(synced)}
+		sw := st.sweeps()
+		if itemsFailed && failed.Incomplete && p.search == sweepIncremental {
+			// GitHub left issues out of the search, so the next incremental
+			// sweep searches the same window again. Once that window reaches
+			// back the full sweep interval, plan runs a full sweep instead.
+			log.Info("Searching the same window again: GitHub left issues out of the search", "updatedSince", since)
+		} else {
+			sw.UpdatedSince = started
+		}
+		sw.Retry = nil
+		if itemsFailed {
+			sw.Retry = r.boundRetries(ctx, src.Name, failed.Retry)
+		}
+		if p.search == sweepFull {
+			sw.LastFull = &v1.ReconcileStatus{StartedAt: started, CompletedAt: done, PostsSynced: int32(synced)}
+			sw.FullGeneration = src.Generation
+			if p.resync != "" {
+				sw.ResyncRequestedAt = p.resync
+			}
+			r.clearRequest(src.Name, p.request)
+			message = fmt.Sprintf("Full sweep: %d posts synced from %s", synced, src.Spec.GitHub.Org)
+		} else {
+			message = fmt.Sprintf("Incremental sweep: %d posts synced from issues updated since %s", synced, since.UTC().Format(time.RFC3339))
+		}
+		log.Info("Swept source", "kind", p.search, "postsSynced", synced, "took", r.Syncer.now().Sub(start).Round(time.Millisecond))
+		if itemsFailed {
+			log.Error(sweepErr, "Some issues failed to sync", "kind", p.search, "postsSynced", synced)
+			problems = append(problems, sweepErr.Error())
+		}
 	}
 
 	next := time.Time{}
@@ -375,12 +388,15 @@ func (r *SourceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			problems = append(problems, "👍 sweep: "+err.Error())
 			next = r.Syncer.now().Add(r.retry())
 		default:
-			sw.LastReactions = &v1.ReconcileStatus{
+			st.sweeps().LastReactions = &v1.ReconcileStatus{
 				StartedAt:   &metav1.Time{Time: start.UTC().Truncate(time.Second)},
 				CompletedAt: metav1.NewTime(r.Syncer.now().UTC().Truncate(time.Second)),
 				PostsSynced: int32(checked),
 			}
-			message += fmt.Sprintf("; 👍 sweep: %d open posts checked", checked)
+			if message != "" {
+				message += "; "
+			}
+			message += fmt.Sprintf("👍 sweep: %d open posts checked", checked)
 			log.Info("Swept 👍 reactions", "postsChecked", checked, "took", r.Syncer.now().Sub(start).Round(time.Millisecond))
 			if err != nil {
 				log.Error(err, "Some posts failed in the 👍 sweep")
@@ -591,8 +607,10 @@ func (r *SourceReconciler) SweepUpdated(ctx context.Context, src *v1.FeedbackSou
 	count := func(res Result) { syncedPosts.WithLabelValues(src.Name, string(res)).Inc() }
 
 	var itemErrs []error
+	var failed []v1.RetryIssue
 	found, err := r.Syncer.GitHub.SearchIssues(ctx, gh.InstallationID, UpdatedQuery(&gh, since), statusField(src), r.Syncer.now())
-	if _, ok := errors.AsType[*github.IncompleteError](err); ok {
+	_, incomplete := errors.AsType[*github.IncompleteError](err)
+	if incomplete {
 		itemErrs = append(itemErrs, err)
 	} else if err != nil {
 		return 0, err
@@ -608,6 +626,7 @@ func (r *SourceReconciler) SweepUpdated(ctx context.Context, src *v1.FeedbackSou
 			}
 			if err != nil {
 				itemErrs = append(itemErrs, fmt.Errorf("reading post %s: %w", v1.PostName(is.Org, is.Repo, is.Number), err))
+				failed = append(failed, v1.RetryIssue{Repository: is.Repo, Number: is.Number})
 				continue
 			}
 		}
@@ -623,7 +642,6 @@ func (r *SourceReconciler) SweepUpdated(ctx context.Context, src *v1.FeedbackSou
 		itemErrs = append(itemErrs, err)
 	}
 	done := map[string]bool{}
-	var failed []v1.RetryIssue
 	for i, res := range results {
 		if res == "" {
 			count("failed")
@@ -672,7 +690,7 @@ func (r *SourceReconciler) SweepUpdated(ctx context.Context, src *v1.FeedbackSou
 		itemErrs = append(itemErrs, err)
 	}
 	if len(itemErrs) > 0 {
-		return synced, &ItemsFailedError{Err: errors.Join(itemErrs...), Retry: append(still, failed...)}
+		return synced, &ItemsFailedError{Err: errors.Join(itemErrs...), Retry: append(still, failed...), Incomplete: incomplete}
 	}
 	return synced, nil
 }

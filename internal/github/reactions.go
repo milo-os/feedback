@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -219,7 +220,8 @@ type Reactions struct {
 	Ref IssueRef
 	// Total is how many there are, including any left out of Users.
 	Total int
-	// Users are the reactions, oldest first, at most MaxReactions.
+	// Users are the reactions, oldest first: the newest MaxReactions, as
+	// trending weighs the newest most.
 	Users []Reaction
 }
 
@@ -233,7 +235,7 @@ func (c *Client) ThumbsUp(ctx context.Context, owner, repo string, number int32)
 	const q = `query($owner: String!, $repo: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $repo) { issue(number: $number) {
     number repository { name owner { login } }
-    reactions(content: THUMBS_UP, first: 100, after: $after, orderBy: {field: CREATED_AT, direction: ASC}) {
+    reactions(content: THUMBS_UP, first: 100, after: $after, orderBy: {field: CREATED_AT, direction: DESC}) {
       totalCount
       pageInfo { hasNextPage endCursor }
       nodes { createdAt user { login } }
@@ -288,6 +290,9 @@ func (c *Client) ThumbsUp(ctx context.Context, owner, repo string, number int32)
 			}
 		}
 		if !is.Reactions.PageInfo.HasNextPage || len(out.Users) >= MaxReactions {
+			// Read newest first, kept oldest first, so a post's stored
+			// reactions don't change order.
+			slices.Reverse(out.Users)
 			return out, nil
 		}
 		cursor := is.Reactions.PageInfo.EndCursor
