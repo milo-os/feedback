@@ -399,11 +399,11 @@ func TestConsumerFindsARecreatedConsumer(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- (&Consumer{JS: js, Handler: rec, BindRetry: 50 * time.Millisecond}).Start(ctx) }()
 	publish(t, js, itemEvent("enhancements", 1, "before"))
-	eventually(t, "the first event is handled", func() error {
+	eventually(t, "the first event is handled and acked", func() error {
 		if rec.count() != 1 {
 			return errors.New("not yet")
 		}
-		return nil
+		return allAcked(ctx, js)
 	})
 
 	if err := js.DeleteConsumer(ctx, ghwebhook.DefaultStream, DefaultConsumer); err != nil {
@@ -431,6 +431,25 @@ func TestConsumerFindsARecreatedConsumer(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Errorf("Start: %v", err)
 	}
+}
+
+// allAcked reports whether every event in the stream has been acked, which
+// removes it from the work queue. The recorder counts an event before its
+// ack reaches the server: a consumer deleted in between leaves the event in
+// the stream, and the recreated consumer delivers it again.
+func allAcked(ctx context.Context, js jetstream.JetStream) error {
+	s, err := js.Stream(ctx, ghwebhook.DefaultStream)
+	if err != nil {
+		return err
+	}
+	info, err := s.Info(ctx)
+	if err != nil {
+		return err
+	}
+	if info.State.Msgs != 0 {
+		return fmt.Errorf("%d events not acked", info.State.Msgs)
+	}
+	return nil
 }
 
 // consumerGoroutines counts the goroutines running in Consumer.Run or a
@@ -464,13 +483,14 @@ func TestConsumerRebindsWithoutLeaking(t *testing.T) {
 	rec := newRecorder()
 	done := make(chan error, 1)
 	go func() { done <- (&Consumer{JS: js, Handler: rec, BindRetry: 20 * time.Millisecond}).Start(ctx) }()
+	// handled waits for n events to be handled and acked: see allAcked.
 	handled := func(n int) {
 		t.Helper()
-		eventually(t, fmt.Sprintf("%d events handled", n), func() error {
+		eventually(t, fmt.Sprintf("%d events handled and acked", n), func() error {
 			if got := rec.count(); got != n {
 				return fmt.Errorf("%d handled", got)
 			}
-			return nil
+			return allAcked(ctx, js)
 		})
 	}
 	publish(t, js, itemEvent("enhancements", 1, "bind-0"))
