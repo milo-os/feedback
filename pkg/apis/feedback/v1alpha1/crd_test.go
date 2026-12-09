@@ -194,6 +194,22 @@ func TestCRDs(t *testing.T) {
 		glob := src("glob-org", "glob-org")
 		glob.Spec.GitHub.Repositories.Exclude = []string{"foo label:x"}
 		expectInvalid(t, c.Create(ctx, glob), "spec.github.repositories.exclude")
+		// Releases and changelog entries are named after their repository,
+		// so it must make a valid object name.
+		for _, repo := range []string{".github", "under_score", "trailing-"} {
+			dot := src("dot-org", "dot-org")
+			dot.Spec.GitHub.Milestones = &v1.MilestoneSource{Repository: repo}
+			expectInvalid(t, c.Create(ctx, dot), "spec.github.milestones.repository")
+			dot.Spec.GitHub.Milestones = nil
+			dot.Spec.GitHub.Changelog = &v1.ChangelogSource{Repository: repo, DiscussionCategory: "changelog"}
+			expectInvalid(t, c.Create(ctx, dot), "spec.github.changelog.repository")
+		}
+		named := src("named-org", "named-org")
+		named.Spec.GitHub.Milestones = &v1.MilestoneSource{Repository: "x.github.io"}
+		named.Spec.GitHub.Changelog = &v1.ChangelogSource{Repository: "Datum-2", DiscussionCategory: "changelog"}
+		if err := c.Create(ctx, named); err != nil {
+			t.Errorf("repositories that make valid names: %v", err)
+		}
 	})
 
 	t.Run("profiles are named after their user", func(t *testing.T) {

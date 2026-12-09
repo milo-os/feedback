@@ -16,8 +16,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"go.miloapis.com/feedback/internal/ghwebhook"
 	"go.miloapis.com/feedback/internal/github"
@@ -616,20 +618,105 @@ func TestReleaseSweep(t *testing.T) {
 	} else if _, ok := errors.AsType[*github.RateLimitError](err); !ok {
 		t.Fatalf("SweepReleases() = %v, want a rate limit", err)
 	}
+	// SweepUpdated has synced its posts by then, so it reports the rate
+	// limit alongside them.
 	if _, err := r.SweepUpdated(ctx, src, mirrorTime, nil); err == nil {
 		t.Fatal("SweepUpdated() succeeded under a rate limit")
-	} else if _, ok := errors.AsType[*github.RateLimitError](err); !ok {
-		t.Fatalf("SweepUpdated() = %v, want a rate limit", err)
+	} else if failed, ok := errors.AsType[*ItemsFailedError](err); !ok || failed.RateLimit == nil {
+		t.Fatalf("SweepUpdated() = %v, want a rate limit with its posts synced", err)
 	}
 	delete(gh.fail, repoKey(org, "roadmap"))
 
-	// Without a milestones repository, the source has no releases.
-	src.Spec.GitHub.Milestones = nil
+	// A source that names no milestones repository GitHub has, through a
+	// typo or a spec applied without its milestones, deletes no releases:
+	// the cover images set on them would go too.
+	gh.fail[repoKey(org, "roadmapp")] = github.ErrNotFound
+	for _, ms := range []*v1.MilestoneSource{{Repository: "roadmapp"}, nil} {
+		src.Spec.GitHub.Milestones = ms
+		n, err = r.SweepReleases(ctx, src)
+		if err != nil || n != 1 {
+			t.Fatalf("milestones %+v: SweepReleases() = %d, %v; want the release kept", ms, n, err)
+		}
+		getRelease(t, c, v1.ReleaseName(org, "roadmap", 1))
+	}
+	// Once it names one GitHub has, the old repository's releases go.
+	next := testMilestone(src, 1)
+	next.Repo, next.URL = "roadmap-2027", "https://github.com/"+org+"/roadmap-2027/milestone/1"
+	gh.putMilestone(next)
+	src.Spec.GitHub.Milestones = &v1.MilestoneSource{Repository: "roadmap-2027"}
 	n, err = r.SweepReleases(ctx, src)
-	if err != nil || n != 0 {
+	if err != nil || n != 1 {
 		t.Fatalf("SweepReleases() = %d, %v", n, err)
 	}
 	wantNo(t, c, &v1.Release{}, v1.ReleaseName(org, "roadmap", 1))
+	getRelease(t, c, v1.ReleaseName(org, "roadmap-2027", 1))
+}
+
+// TestMirrorsRateLimitedAfterPosts: a rate limit in the releases or
+// changelog comes after the posts are synced, so the sweep is recorded
+// before waiting for GitHub's retry time.
+func TestMirrorsRateLimitedAfterPosts(t *testing.T) {
+	c := milo(t)
+	gh := newFakeGitHub()
+	src := mirrorSource(t, c)
+	org := src.Spec.GitHub.Org
+	s, clk := clockedSyncer(c, gh)
+	r := &SourceReconciler{Client: c, Syncer: s}
+	gh.put(sweepIssue(t, src, "enhancements", 1))
+	retryAt := clk.now().Add(3 * time.Minute)
+	gh.fail[repoKey(org, "datum")] = &github.RateLimitError{RetryAt: retryAt, Message: "slow down"}
+
+	res, got := reconcileSource(t, r, src)
+	if res.RequeueAfter < 3*time.Minute || res.RequeueAfter > 4*time.Minute {
+		t.Errorf("RequeueAfter = %v, want just after GitHub's retry time", res.RequeueAfter)
+	}
+	ready := meta.FindStatusCondition(got.Status.Conditions, v1.FeedbackSourceConditionReady)
+	if ready == nil || ready.Reason != v1.FeedbackSourceReasonRateLimited || !strings.Contains(ready.Message, "releases and changelog") {
+		t.Errorf("Ready = %+v, want RateLimited by the releases and changelog", ready)
+	}
+	sw := got.Status.Sweeps
+	if got.Status.LastReconcile == nil || sw == nil || sw.LastFull == nil || sw.UpdatedSince == nil {
+		t.Fatalf("status = %+v, want the full sweep recorded", got.Status)
+	}
+	getPost(t, c, v1.PostName(org, "enhancements", 1))
+}
+
+// TestNewReleaseWithoutStatusIsRemoved: a release whose first status apply
+// fails is removed again, rather than listed with no title.
+func TestNewReleaseWithoutStatusIsRemoved(t *testing.T) {
+	ctx := context.Background()
+	c := milo(t)
+	wc, err := client.NewWithWatch(envCfg.Config, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failing := true
+	flaky := interceptor.NewClient(wc, interceptor.Funcs{
+		SubResourceApply: func(ctx context.Context, c client.Client, sub string, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+			if failing {
+				return errors.New("the API server is unhappy")
+			}
+			return c.SubResource(sub).Apply(ctx, obj, opts...)
+		},
+	})
+	gh := newFakeGitHub()
+	src := mirrorSource(t, c)
+	org := src.Spec.GitHub.Org
+	s := newSyncer(flaky, gh)
+	gh.putMilestone(testMilestone(src, 1))
+	name := v1.ReleaseName(org, "roadmap", 1)
+
+	if _, err := s.SyncRelease(ctx, src, 1); err == nil {
+		t.Fatal("SyncRelease() succeeded with its status apply failing")
+	}
+	wantNo(t, c, &v1.Release{}, name)
+
+	failing = false
+	res, err := s.SyncRelease(ctx, src, 1)
+	wantResult(t, "the next sync", res, err, Created)
+	if rel := getRelease(t, c, name); rel.Status.Title == "" {
+		t.Errorf("release %+v, want its title", rel.Status)
+	}
 }
 
 // Changelog entries.
@@ -656,7 +743,8 @@ func TestChangelogEntrySync(t *testing.T) {
 		Title:       d.Title,
 		PublishedAt: metav1.NewTime(mirrorTime),
 		Categories:  []string{"deliver", "experience"},
-		BodyHTML:    SanitizeHTML(d.BodyHTML),
+		// The link to the private issue is unwrapped, leaving its text.
+		BodyHTML: SanitizeHTML(strings.Replace(d.BodyHTML, `<a href="https://github.com/`+org+`/secret/issues/3">secret</a>`, "secret", 1)),
 		// #2 has no post; secret#3 is private, so it's no reference at
 		// all; #4 is a pull request and #5 a discussion.
 		Posts:     []string{v1.PostName(org, "roadmap", 1)},
@@ -906,12 +994,28 @@ func TestParseReleaseTitle(t *testing.T) {
 		{"Q1: Foundations", "", ""},
 		{"Datum Cloud 1.0", "", "1.0"},
 		{"Datum Launch Release", "", ""},
+		{`Fix "foo" bugs`, "", ""},
+		{`"Hedy" - October 2026`, "", ""},
+		{`Datum Cloud 1.0 "beta"`, "", "1.0"},
+		{`October 2026 — "Hedy"`, "Hedy", ""},
 		{"", "", ""},
 	} {
 		codename, version := ParseReleaseTitle(tt.title)
 		if codename != tt.codename || version != tt.version {
 			t.Errorf("ParseReleaseTitle(%q) = %q, %q; want %q, %q", tt.title, codename, version, tt.codename, tt.version)
 		}
+	}
+}
+
+func TestUnlinkIssues(t *testing.T) {
+	body := `<p>Ships <a href="https://github.com/datum-cloud/enhancements/issues/913" class="issue-link">#913</a> and <a href="https://github.com/datum-cloud/secret/issues/7" class="issue-link">datum-cloud/secret#7</a>, see <a href="https://github.com/datum-cloud/secret/issues/7#issuecomment-1"><code>here</code></a>.</p>`
+	got := UnlinkIssues(body, func(r github.IssueRef) bool { return r.Repo == "secret" })
+	want := `<p>Ships <a href="https://github.com/datum-cloud/enhancements/issues/913" class="issue-link">#913</a> and datum-cloud/secret#7, see <code>here</code>.</p>`
+	if got != want {
+		t.Errorf("UnlinkIssues() =\n%s\nwant\n%s", got, want)
+	}
+	if got := UnlinkIssues(body, func(github.IssueRef) bool { return false }); got != body {
+		t.Errorf("UnlinkIssues() dropping nothing changed the body:\n%s", got)
 	}
 }
 

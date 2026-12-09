@@ -192,8 +192,9 @@ one per org: a sweep treats every post of its org as its own.
   becomes a `Release` named `<org>.<repo>.<milestone number>`, which stays
   the same when the milestone is renamed. Its status has the title; a
   codename and version read from it (`October 2026 - "Hedy"` is codename
-  `Hedy`, `Hedy: 2.0` is `Hedy` and `2.0`, `Datum Cloud 1.0` is version
-  `1.0`); `dueOn` as a date; `shipped` when the milestone is closed; the
+  `Hedy`, a quoted name only counting at the end after a dash; `Hedy: 2.0`
+  is `Hedy` and `2.0`; `Datum Cloud 1.0` and `Datum Cloud 1.0 "beta"` are
+  version `1.0`); `dueOn` as a date; `shipped` when the milestone is closed; the
   description, which GitHub doesn't render, rendered from markdown without
   raw HTML and sanitised like post bodies; the posts of the milestone's
   issues that have posts; and `github` (URL, number, `updatedAt`).
@@ -210,7 +211,10 @@ one per org: a sweep treats every post of its org as its own.
   `datum-cloud/enhancements#913` and issue URLs all as links to the issue,
   and leaves pull requests, discussions and references in code alone. Only
   issues in public repositories are kept, since the app can see private
-  ones. `posts` are those of them that have posts.
+  ones, and links to the others are unwrapped in the body, leaving their
+  text. `posts` are those of them that have posts. The `repository` of
+  `milestones` and `changelog` must make a valid object name, so the org's
+  `.github` repository can't be used.
 - **Releases and entries are written as posts are.** Each object's sync
   holds its lock. Only a direct read of a milestone or discussion creates
   one; a listing updates objects that exist, and has a new item read again.
@@ -220,7 +224,11 @@ one per org: a sweep treats every post of its org as its own.
   is never written over it. A release or entry is deleted when its
   milestone or discussion is deleted, its repository isn't public, the
   discussion leaves the category or repository, or the source stops naming
-  the repository.
+  the repository. Releases from a repository the source stops naming are
+  deleted only once it names a milestones repository GitHub returns, so a
+  typo or a spec applied without `milestones` doesn't delete them and the
+  cover images set on them. A new object whose first status apply fails is
+  deleted again, rather than listed with no title.
 - **Release and changelog sweeps.** Every search sweep, full or incremental,
   then lists the source's milestones (with their issues) and the changelog
   category's discussions (number, update time and 👍 count, without bodies).
@@ -228,8 +236,9 @@ one per org: a sweep treats every post of its org as its own.
   entry is missing, older, or has another 👍 count, and every one is read
   on a full sweep, so posts created since are linked. Each release or entry
   the listing didn't return is read on its own before it is deleted. Their
-  failures count as failed items of the search sweep, and a rate limit
-  stops it. They aren't added to `status.sweeps.retry` and don't hold back
+  failures count as failed items of the search sweep. A rate limit stops
+  them, but the search sweep, whose posts are done, is still recorded
+  before the source waits for GitHub's retry time. They aren't added to `status.sweeps.retry` and don't hold back
   `updatedSince`: every sweep lists all milestones and discussions again,
   so whatever failed is read again then. `feedback_sync_releases_total{source,result}` and
   `feedback_sync_changelog_entries_total{source,result}` count them.
