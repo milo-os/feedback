@@ -16,8 +16,8 @@ import (
 const maxDigestItems = 500
 
 // queueDigest adds items to the user's FeedbackDigest, named after the
-// user, creating it if need be. A digest holds one line per post: an item
-// replaces any earlier one for its post. Nothing is queued for a user who
+// user, creating it if need be. A digest holds one line per post (see
+// addDigestItems). Nothing is queued for a user who
 // turned digest emails off in their FeedbackProfile.
 //
 // The digest is read and written back at the resourceVersion read, so two
@@ -56,14 +56,23 @@ func queueDigest(ctx context.Context, c client.Client, user string, items []v1.D
 	return c.Update(ctx, &d)
 }
 
-// addDigestItems returns have with items added, each replacing an earlier
-// item for its post or submission, oldest first and at most maxDigestItems.
+// addDigestItems returns have with items added, oldest first and at most
+// maxDigestItems. A digest holds one line per post or submission, so an
+// item replaces an earlier one for it, except that part-shipped never
+// replaces a stage the post reached (picked-up, released or closed): that
+// is the news, whether it came in the same call or an earlier one.
 func addDigestItems(have, items []v1.DigestItem) []v1.DigestItem {
 	out := slices.Clone(have)
 	for _, it := range items {
-		out = slices.DeleteFunc(out, func(x v1.DigestItem) bool {
+		same := func(x v1.DigestItem) bool {
 			return (it.Post != "" && x.Post == it.Post) || (it.Submission != "" && x.Submission == it.Submission)
-		})
+		}
+		if it.Event == v1.DigestEventPartShipped && slices.ContainsFunc(out, func(x v1.DigestItem) bool {
+			return same(x) && x.Event != v1.DigestEventPartShipped
+		}) {
+			continue
+		}
+		out = slices.DeleteFunc(out, same)
 		out = append(out, it)
 	}
 	if n := len(out); n > maxDigestItems {

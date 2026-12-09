@@ -31,7 +31,7 @@ datum-cloud/enhancements#943.
   `feedback-sync`. The operator owns post `votes`, `delivery` and
   `conditions`, except the GitHub parts of them: `votes.github` and
   `githubReactions` (`feedback-sync-reactions`) and `delivery.work`'s
-  `total`, `done` and `items` (`feedback-sync-work`). All use server-side
+  `synced`, `total`, `done` and `items` (`feedback-sync-work`). All use server-side
   apply with their own field manager.
   Never apply two of them with the same manager: an apply drops fields its
   manager applied before and left out. Staff can only patch

@@ -178,11 +178,12 @@ func (r *SourceReconciler) SweepReactions(ctx context.Context, src *v1.FeedbackS
 // workDue reports whether the 👍 sweep reads the work behind an open post:
 // it is planned or picked up and has work, whose pull requests change
 // without its issue changing; or its issue has work and the post none, or
-// the other way round, as when a pull request was linked to it.
+// the other way round, as when a pull request was linked to it; or its
+// work was never synced, which the operator waits for.
 func workDue(p *v1.Post, s *github.IssueSummary) bool {
 	has := hasWork(&p.Status)
 	if s.SubIssues == 0 && s.PullRequests == 0 {
-		return has
+		return has || !workOf(&p.Status).Synced
 	}
 	return !has || inDelivery(p)
 }

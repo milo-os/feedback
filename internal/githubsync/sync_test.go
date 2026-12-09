@@ -539,10 +539,15 @@ func TestSyncCreatesThenSkipsNoOps(t *testing.T) {
 	if st.LastSyncedAt == nil {
 		t.Error("lastSyncedAt not set")
 	}
+	// Besides feedback-sync, only feedback-sync-work writes it, to mark its
+	// work synced.
 	for _, m := range p.ManagedFields {
-		if m.Manager != FieldManager {
-			t.Errorf("field manager %q wrote the post; only %q should", m.Manager, FieldManager)
+		if m.Manager != FieldManager && m.Manager != WorkFieldManager {
+			t.Errorf("field manager %q wrote the post; only %q and %q should", m.Manager, FieldManager, WorkFieldManager)
 		}
+	}
+	if w := workOf(&p.Status); !w.Synced || !w.empty() {
+		t.Errorf("work = %+v, want none, synced", w)
 	}
 
 	rv := p.ResourceVersion

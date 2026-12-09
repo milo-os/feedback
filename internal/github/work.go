@@ -195,13 +195,16 @@ func (c *Client) Work(ctx context.Context, owner, repo string, number int32, sta
 
 // workIgnorable reports whether the data that came with a Work read's
 // errors can be used: each is ignorable as for Issue, so pull requests
-// GitHub refuses are left out, or is about one sub-issue, which comes back
+// GitHub refuses are left out, or refuses one sub-issue, which comes back
 // null and is left out. GitHub refuses, rather than nulls, work in a
-// repository the installation can't see. An error about the whole list of
-// sub-issues isn't ignorable: an empty list would read as no work.
+// repository the installation can't see. Any other error, such as a
+// timeout on one sub-issue, isn't ignorable: leaving the sub-issue out
+// would change the post's totals and could move its stage back. Nor is an
+// error about the whole list of sub-issues: an empty list would read as no
+// work.
 func (e Errors) workIgnorable() bool {
 	for _, x := range e {
-		if x.Type == "NOT_FOUND" || slices.Contains(x.Path, any("projectItems")) || slices.Contains(x.Path, any("closedByPullRequestsReferences")) || aboutOneNode(x.Path) {
+		if x.Type == "NOT_FOUND" || slices.Contains(x.Path, any("projectItems")) || x.refusedPullRequests() || (x.refused() && aboutOneNode(x.Path)) {
 			continue
 		}
 		return false

@@ -203,6 +203,24 @@ func TestAddDigestItems(t *testing.T) {
 	if have[0].Event != v1.DigestEventPickedUp {
 		t.Error("addDigestItems changed its input")
 	}
+	// Part-shipped never replaces a stage the post reached, in the same
+	// call or an earlier one; a later part-shipped replaces an earlier one.
+	pickedUp := v1.DigestItem{Event: v1.DigestEventPickedUp, Post: "c", At: at}
+	shippedA := v1.DigestItem{Event: v1.DigestEventPartShipped, Post: "c", Changelog: "A", At: at}
+	shippedB := v1.DigestItem{Event: v1.DigestEventPartShipped, Post: "c", Changelog: "B", At: at}
+	for _, tt := range []struct {
+		have, add, want []v1.DigestItem
+	}{
+		{nil, []v1.DigestItem{pickedUp, shippedA, shippedB}, []v1.DigestItem{pickedUp}},
+		{[]v1.DigestItem{pickedUp}, []v1.DigestItem{shippedA}, []v1.DigestItem{pickedUp}},
+		{nil, []v1.DigestItem{shippedA, shippedB}, []v1.DigestItem{shippedB}},
+		{[]v1.DigestItem{shippedA}, []v1.DigestItem{pickedUp}, []v1.DigestItem{pickedUp}},
+	} {
+		if got := addDigestItems(tt.have, tt.add); !slices.Equal(got, tt.want) {
+			t.Errorf("addDigestItems(%+v, %+v) = %+v, want %+v", tt.have, tt.add, got, tt.want)
+		}
+	}
+
 	var many []v1.DigestItem
 	for i := range maxDigestItems {
 		many = append(many, v1.DigestItem{Event: v1.DigestEventPickedUp, Post: fmt.Sprint(i), At: at})
@@ -267,6 +285,66 @@ func wantDigest(t *testing.T, c client.Client, user string, want ...v1.DigestIte
 	})
 }
 
+// TestDeliveryWaitsForSyncedWork: the first look at an open post waits for
+// feedback-sync to have read its work, so work it already had isn't
+// announced; and nothing is announced while a post is hidden, though its
+// stage moves on.
+func TestDeliveryWaitsForSyncedWork(t *testing.T) {
+	now := &clock{now: time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)}
+	c := start(t, now)
+	ctx := context.Background()
+	name := "datum-cloud.enhancements.913"
+	if err := c.Create(ctx, &v1.Post{ObjectMeta: metav1.ObjectMeta{Name: name}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Create(ctx, &v1.Subscription{ObjectMeta: metav1.ObjectMeta{Name: v1.OwnedName(name, "u1")}, Spec: v1.SubscriptionSpec{PostRef: v1.PostReference{Name: name}, UserRef: v1.UserReference{Name: "u1"}, Reason: v1.SubscriptionReasonManual}}); err != nil {
+		t.Fatal(err)
+	}
+	updatePostStatus(t, c, name, func(st *v1.PostStatus) {
+		st.State = v1.PostStateBacklog
+		st.GitHub = &v1.GitHubIssue{Org: "datum-cloud", Repository: "enhancements", Number: 913, URL: "https://github.com/datum-cloud/enhancements/issues/913", State: "open"}
+	})
+	// Without its work synced, the operator leaves the post alone.
+	for range 10 {
+		var p v1.Post
+		if err := c.Get(ctx, types.NamespacedName{Name: name}, &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.Status.Delivery != nil || p.Labels[v1.LabelStage] != "" {
+			t.Fatalf("delivery %+v, label %q before the work was synced", p.Status.Delivery, p.Labels[v1.LabelStage])
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	// The work arrives, already picked up: the first look records it
+	// without telling anyone.
+	updatePostStatus(t, c, name, func(st *v1.PostStatus) {
+		st.Delivery = &v1.DeliveryStatus{Work: &v1.DeliveryWork{Synced: true, Total: 1, Items: []v1.WorkItem{{
+			Kind: "issue", Ref: "datum-cloud/compute#400", State: "open", Status: v1.PostStateInProgress,
+		}}}}
+	})
+	if d := wantStage(t, c, name, v1.DeliveryStagePickedUp).Status.Delivery; d.HighestNotified != v1.DeliveryStagePickedUp {
+		t.Errorf("delivery = %+v", d)
+	}
+
+	// Hidden, the post closes: its stage and highestNotified move on, and
+	// its follower isn't told.
+	var p v1.Post
+	if err := c.Get(ctx, types.NamespacedName{Name: name}, &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Spec.Hidden = true
+	if err := c.Update(ctx, &p); err != nil {
+		t.Fatal(err)
+	}
+	updatePostStatus(t, c, name, func(st *v1.PostStatus) { st.State = v1.PostStateClosed })
+	if d := wantStage(t, c, name, v1.DeliveryStageClosed).Status.Delivery; d.HighestNotified != v1.DeliveryStageClosed {
+		t.Errorf("delivery = %+v", d)
+	}
+	if items, err := digestItems(c, "u1"); err != nil || len(items) != 0 {
+		t.Errorf("digest of u1 = %+v, %v; want nothing", items, err)
+	}
+}
+
 // TestDeliveryReconciler follows a post from request to release and back,
 // and checks what its followers are told.
 func TestDeliveryReconciler(t *testing.T) {
@@ -281,6 +359,7 @@ func TestDeliveryReconciler(t *testing.T) {
 	updatePostStatus(t, c, name, func(st *v1.PostStatus) {
 		st.State = v1.PostStateBacklog
 		st.GitHub = &v1.GitHubIssue{Org: "datum-cloud", Repository: "enhancements", Number: 912, URL: "https://github.com/datum-cloud/enhancements/issues/912", State: "open", CreatedAt: created}
+		st.Delivery = &v1.DeliveryStatus{Work: &v1.DeliveryWork{Synced: true}}
 	})
 	p := wantStage(t, c, name, v1.DeliveryStageRequested)
 	if d := p.Status.Delivery; d.HighestNotified != v1.DeliveryStageRequested || len(d.History) != 1 || !d.History[0].At.Equal(&created) {
@@ -304,7 +383,7 @@ func TestDeliveryReconciler(t *testing.T) {
 
 	// A sub-issue gets an open pull request.
 	updatePostStatus(t, c, name, func(st *v1.PostStatus) {
-		st.Delivery.Work = &v1.DeliveryWork{Total: 1, Items: []v1.WorkItem{{
+		st.Delivery.Work = &v1.DeliveryWork{Synced: true, Total: 1, Items: []v1.WorkItem{{
 			Kind: "issue", Ref: "datum-cloud/compute#311", State: "open", Status: v1.PostStateBacklog,
 			PullRequests: []v1.PullRequestRef{{Ref: "datum-cloud/compute#318", State: "open"}},
 		}}}
@@ -314,6 +393,16 @@ func TestDeliveryReconciler(t *testing.T) {
 		t.Errorf("cause = %q", h[len(h)-1].Cause)
 	}
 	wantDigest(t, c, "u1", v1.DigestItem{Event: v1.DigestEventPickedUp, Post: name})
+	// u1's digest is sent, which empties it: a part-shipped line wouldn't
+	// replace the picked-up one still waiting.
+	eventually(t, "sending u1's digest", func() error {
+		var d v1.FeedbackDigest
+		if err := c.Get(ctx, types.NamespacedName{Name: "u1"}, &d); err != nil {
+			return err
+		}
+		d.Spec.Items, d.Spec.ItemCount = nil, 0
+		return c.Update(ctx, &d)
+	})
 
 	// A changelog entry ships the sub-issue but doesn't link the post.
 	entry := &v1.ChangelogEntry{ObjectMeta: metav1.ObjectMeta{Name: "datum-cloud.datum.303"}}

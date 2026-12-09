@@ -28,9 +28,12 @@ const WorkFieldManager = "feedback-sync-work"
 // SyncedWork is the part of a post's status.delivery.work that
 // feedback-sync owns.
 type SyncedWork struct {
-	Total int32         `json:"total,omitempty"`
-	Done  int32         `json:"done,omitempty"`
-	Items []v1.WorkItem `json:"items,omitempty"`
+	// Synced is always set on what feedback-sync writes, so the operator
+	// can tell no work from work not read yet (see v1.DeliveryWork).
+	Synced bool          `json:"synced,omitempty"`
+	Total  int32         `json:"total,omitempty"`
+	Done   int32         `json:"done,omitempty"`
+	Items  []v1.WorkItem `json:"items,omitempty"`
 }
 
 // empty reports whether there is no work to write.
@@ -42,7 +45,7 @@ func workOf(st *v1.PostStatus) SyncedWork {
 		return SyncedWork{}
 	}
 	w := st.Delivery.Work
-	return SyncedWork{Total: w.Total, Done: w.Done, Items: w.Items}
+	return SyncedWork{Synced: w.Synced, Total: w.Total, Done: w.Done, Items: w.Items}
 }
 
 // DesiredWork maps the work GitHub returned for a post's issue to what
@@ -168,6 +171,7 @@ func (s *Syncer) syncWork(ctx context.Context, src *v1.FeedbackSource, name stri
 		}
 		want = DesiredWork(&src.Spec, w)
 	}
+	want.Synced = true
 	if equality.Semantic.DeepEqual(normalWork(have), normalWork(want)) {
 		return false, nil
 	}
@@ -242,25 +246,22 @@ func (s *Syncer) readSubIssueProjects(ctx context.Context, src *v1.FeedbackSourc
 // A status apply never creates a post; if the post is gone the error is
 // errGone.
 func (s *Syncer) applyWork(ctx context.Context, name string, w SyncedWork) error {
-	status := map[string]any{}
-	if !w.empty() {
-		raw, err := json.Marshal(w)
-		if err != nil {
-			return err
-		}
-		var work map[string]any
-		if err := json.Unmarshal(raw, &work); err != nil {
-			return err
-		}
-		status["delivery"] = map[string]any{"work": work}
+	raw, err := json.Marshal(w)
+	if err != nil {
+		return err
 	}
+	var work map[string]any
+	if err := json.Unmarshal(raw, &work); err != nil {
+		return err
+	}
+	status := map[string]any{"delivery": map[string]any{"work": work}}
 	u := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": v1.SchemeGroupVersion.String(),
 		"kind":       "Post",
 		"metadata":   map[string]any{"name": name},
 		"status":     status,
 	}}
-	err := s.Client.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(WorkFieldManager), client.ForceOwnership)
+	err = s.Client.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(WorkFieldManager), client.ForceOwnership)
 	if apierrors.IsNotFound(err) {
 		return fmt.Errorf("applying work to post %s: %w: %w", name, errGone, err)
 	}
@@ -273,9 +274,10 @@ func (s *Syncer) applyWork(ctx context.Context, name string, w SyncedWork) error
 // withWork syncs the work behind a post after its issue was synced with
 // result res, and returns the result of both. A post is read for work when
 // its issue has sub-issues or closing pull requests, or it has work to
-// remove. The caller holds the post's lock.
+// remove; one whose work was never synced is marked synced. The caller
+// holds the post's lock.
 func (s *Syncer) withWork(ctx context.Context, src *v1.FeedbackSource, name string, is *github.Issue, have SyncedWork, res Result) (Result, error) {
-	if is.SubIssues == 0 && is.PullRequests == 0 && have.empty() {
+	if is.SubIssues == 0 && is.PullRequests == 0 && have.empty() && have.Synced {
 		return res, nil
 	}
 	changed, err := s.syncWork(ctx, src, name, github.IssueRef{Org: is.Org, Repo: is.Repo, Number: is.Number}, have, is.SubIssues, is.PullRequests)

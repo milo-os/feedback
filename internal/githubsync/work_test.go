@@ -124,10 +124,14 @@ func TestSyncWork(t *testing.T) {
 	gh.put(is)
 	name := v1.PostName(is.Org, is.Repo, is.Number)
 
-	// No work: nothing is read.
+	// No work: nothing is read, and the post is marked synced, so the
+	// operator knows it has none.
 	syncIssue(t, s, src, is, Created)
 	if reads := gh.takeWorkReads(); len(reads) != 0 {
 		t.Errorf("work reads = %v for an issue with none", reads)
+	}
+	if got := workOfPost(t, c, name); !reflect.DeepEqual(got, SyncedWork{Synced: true}) {
+		t.Errorf("work = %+v, want none, synced", got)
 	}
 
 	gh.setWork(is, &github.Work{
@@ -137,7 +141,7 @@ func TestSyncWork(t *testing.T) {
 		},
 	})
 	syncIssue(t, s, src, is, Updated)
-	want := SyncedWork{Total: 1, Items: []v1.WorkItem{{
+	want := SyncedWork{Synced: true, Total: 1, Items: []v1.WorkItem{{
 		Kind: "issue", Ref: strings.ToLower(org) + "/compute#311", Title: "Work 311", State: "open",
 		URL: fmt.Sprintf("https://github.com/%s/compute/issues/311", org), Status: v1.PostStateInProgress,
 		PullRequests: []v1.PullRequestRef{{Ref: strings.ToLower(org) + "/compute#318", State: "open"}},
@@ -199,8 +203,8 @@ func TestSyncWork(t *testing.T) {
 	gh.setWork(is, nil)
 	syncIssue(t, s, src, is, Updated)
 	p = getPost(t, c, name)
-	if got := normalWork(workOf(&p.Status)); !got.empty() {
-		t.Errorf("work = %+v, want none", got)
+	if got := normalWork(workOf(&p.Status)); !got.empty() || !got.Synced {
+		t.Errorf("work = %+v, want none, synced", got)
 	}
 	if d := p.Status.Delivery; d == nil || d.Stage != v1.DeliveryStagePickedUp || d.Work == nil || len(d.Work.PartShipped) != 1 {
 		t.Errorf("the operator's delivery fields were lost: %+v", d)
@@ -369,5 +373,41 @@ func TestPrivatizedWorkRepo(t *testing.T) {
 	reads := gh.takeRepoReads()
 	if len(reads) != 1 || !slices.Contains(reads[0], strings.ToLower(org+"/compute")) {
 		t.Errorf("repository reads = %v, want compute read with the posts' repositories", reads)
+	}
+}
+
+// TestReactionsSweepMarksWorkSynced: an open post whose work was never
+// marked synced, as for posts created before the marker, is marked by the
+// 👍 sweep without reading GitHub, so the operator can look at it.
+func TestReactionsSweepMarksWorkSynced(t *testing.T) {
+	c := milo(t)
+	gh := newFakeGitHub()
+	src := sweepSource(t, c)
+	s := newSyncer(c, gh)
+	r := &SourceReconciler{Client: c, Syncer: s}
+	is := sweepIssue(t, src, "enhancements", 1)
+	gh.put(is)
+	syncIssue(t, s, src, is, Created)
+	name := v1.PostName(is.Org, is.Repo, is.Number)
+	// Take the marker away, as if the post predated it.
+	u := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": v1.SchemeGroupVersion.String(), "kind": "Post",
+		"metadata": map[string]any{"name": name}, "status": map[string]any{},
+	}}
+	if err := c.Status().Apply(context.Background(), client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(WorkFieldManager), client.ForceOwnership); err != nil {
+		t.Fatal(err)
+	}
+	if workOfPost(t, c, name).Synced {
+		t.Fatal("the marker is still there")
+	}
+
+	if _, err := r.SweepReactions(context.Background(), src); err != nil {
+		t.Fatal(err)
+	}
+	if got := workOfPost(t, c, name); !got.Synced || !got.empty() {
+		t.Errorf("work = %+v, want none, synced", got)
+	}
+	if reads := gh.takeWorkReads(); len(reads) != 0 {
+		t.Errorf("work reads = %v; an issue with none needs no read", reads)
 	}
 }

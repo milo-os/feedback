@@ -267,9 +267,15 @@ type DeliveryEvent struct {
 }
 
 // DeliveryWork summarises sub-issues and linked pull requests. Only public
-// issues and pull requests are included. feedback-sync writes total, done
-// and items; the operator writes partShipped.
+// issues and pull requests are included. feedback-sync writes synced,
+// total, done and items; the operator writes partShipped.
 type DeliveryWork struct {
+	// Synced is set once feedback-sync has read the post's work, even when
+	// there is none. Until then the operator doesn't work out an open
+	// post's stage: its first look records the stage without announcing
+	// it, and would miss work sync hadn't written yet.
+	// +optional
+	Synced bool `json:"synced,omitempty"`
 	// Total and Done count sub-issues when there are any, otherwise linked
 	// pull requests. A sub-issue closed as not planned and a pull request
 	// closed without merging aren't counted. A sub-issue is done when its

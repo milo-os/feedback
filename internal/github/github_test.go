@@ -358,6 +358,19 @@ func TestIssue(t *testing.T) {
 	if is, err := c.Issue(ctx, "datum-cloud", "enhancements", 912, ""); err != nil || is.PullRequests != 0 || is.SubIssues != 3 {
 		t.Errorf("Issue() without pull request access = %+v, %v; want it without pull requests", is, err)
 	}
+	// Any other error about them fails the read, rather than reading as no
+	// pull requests.
+	f.graphql = func(w http.ResponseWriter, q string, vars map[string]any) {
+		is := issueJSON(912, created)
+		is["closedByPullRequestsReferences"] = nil
+		respond(w, map[string]any{
+			"data":   map[string]any{"repository": map[string]any{"issue": is}},
+			"errors": []any{map[string]any{"type": "SERVICE_UNAVAILABLE", "path": []any{"repository", "issue", "closedByPullRequestsReferences"}, "message": "try again"}},
+		})
+	}
+	if is, err := c.Issue(ctx, "datum-cloud", "enhancements", 912, ""); err == nil {
+		t.Errorf("Issue() with a pull request read timing out = %+v, want an error", is)
+	}
 }
 
 func TestRetriesWithANewTokenOn401(t *testing.T) {
@@ -935,6 +948,21 @@ func TestWork(t *testing.T) {
 		case float64(1):
 			respond(w, map[string]any{"data": map[string]any{"repository": map[string]any{"issue": nil}},
 				"errors": []any{map[string]any{"type": "NOT_FOUND", "path": []any{"repository", "issue"}, "message": "Could not resolve to an Issue"}}})
+		case float64(4), float64(5):
+			// A sub-issue or a closing pull request GitHub failed to
+			// answer for, rather than refused.
+			path := []any{"repository", "issue", "subIssues", "nodes", 0}
+			if vars["number"] == float64(5) {
+				path = []any{"repository", "issue", "closedByPullRequestsReferences", "nodes", 0}
+			}
+			respond(w, map[string]any{
+				"data": map[string]any{"repository": map[string]any{"issue": map[string]any{
+					"number": 4, "repository": repo("datum-cloud", "enhancements", "PUBLIC"),
+					"closedByPullRequestsReferences": map[string]any{"totalCount": 1, "nodes": []any{nil}},
+					"subIssues":                      map[string]any{"totalCount": 1, "nodes": []any{nil}},
+				}}},
+				"errors": []any{map[string]any{"type": "SERVICE_UNAVAILABLE", "path": path, "message": "try again"}},
+			})
 		case float64(3):
 			respond(w, map[string]any{"data": map[string]any{"repository": map[string]any{"issue": map[string]any{
 				"number": 3, "repository": repo("datum-cloud", "enhancements", "PUBLIC"),
@@ -983,5 +1011,10 @@ func TestWork(t *testing.T) {
 	}
 	if _, err := c.Work(ctx, "datum-cloud", "enhancements", 2, "", true); err == nil || errors.Is(err, ErrNotFound) {
 		t.Errorf("Work(2) error = %v, want an error that isn't ErrNotFound", err)
+	}
+	for _, n := range []int32{4, 5} {
+		if w, err := c.Work(ctx, "datum-cloud", "enhancements", n, "", true); err == nil {
+			t.Errorf("Work(%d) = %+v, want an error: leaving the item out would change the totals", n, w)
+		}
 	}
 }

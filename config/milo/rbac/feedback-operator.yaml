@@ -16,7 +16,8 @@ rules:
   - apiGroups: [feedback.miloapis.com]
     resources: [posts/status, votes/status, submissions/status, submissionreviews/status, securityreports/status]
     verbs: [get, update, patch]
-  # patch only to apply a post's feedback.miloapis.com/stage label.
+  # patch only to apply a post's feedback.miloapis.com/stage label, which
+  # feedback-operator-posts.yaml enforces at admission.
   - apiGroups: [feedback.miloapis.com]
     resources: [posts]
     verbs: [patch]

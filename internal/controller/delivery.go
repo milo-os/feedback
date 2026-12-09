@@ -258,6 +258,13 @@ func (r *DeliveryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if post.DeletionTimestamp != nil || post.Status.MergedInto != "" || post.Status.GitHub == nil {
 		return ctrl.Result{}, nil
 	}
+	// The first look at a post records its stage without announcing it.
+	// feedback-sync writes an open post's work in a second apply, so the
+	// first look waits for it, or work that was already there would be
+	// announced when it arrived. A closed post's work can't move it on.
+	if w := workOfPost(&post); post.Status.GitHub.State == "open" && !w.Synced && currentDelivery(post.Status.Delivery).Stage == "" {
+		return ctrl.Result{}, nil
+	}
 	in, err := r.inputs(ctx, &post)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -267,8 +274,10 @@ func (r *DeliveryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	// Followers are told before highestNotified moves, so a failure
 	// between the two tells them again rather than not at all; a digest
-	// holds one line per post, so telling them twice is harmless.
-	if len(out) > 0 {
+	// holds one line per post, so telling them twice is harmless. Nothing
+	// is announced while the post is hidden, since followers can't open
+	// it, but its stage and highestNotified are still kept.
+	if len(out) > 0 && !post.Spec.Hidden {
 		if err := r.queue(ctx, post.Name, out); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -295,6 +304,14 @@ func (r *DeliveryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}
 	return ctrl.Result{}, nil
+}
+
+// workOfPost is a post's work, or none.
+func workOfPost(p *v1.Post) v1.DeliveryWork {
+	if p.Status.Delivery == nil || p.Status.Delivery.Work == nil {
+		return v1.DeliveryWork{}
+	}
+	return *p.Status.Delivery.Work
 }
 
 // inputs reads the releases and changelog entries that link a post or its

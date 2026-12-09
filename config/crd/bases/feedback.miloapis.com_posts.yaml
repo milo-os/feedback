@@ -297,6 +297,13 @@ spec:
                           type: object
                         type: array
                         x-kubernetes-list-type: atomic
+                      synced:
+                        description: |-
+                          Synced is set once feedback-sync has read the post's work, even when
+                          there is none. Until then the operator doesn't work out an open
+                          post's stage: its first look records the stage without announcing
+                          it, and would miss work sync hadn't written yet.
+                        type: boolean
                       total:
                         description: |-
                           Total and Done count sub-issues when there are any, otherwise linked
