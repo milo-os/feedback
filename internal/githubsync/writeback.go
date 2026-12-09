@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -103,17 +104,19 @@ func (a App) SetVotes(ctx context.Context, installationID int64, projectID, item
 // IssueWriter creates the GitHub issue for each approved submission: in
 // Repository, of IssueType, from the review's public title and body, with
 // a footer linking to the submission in the staff portal and nothing else
-// about it. It adds the issue to the project of the repository's
-// FeedbackSource with no Status, records it on the review's status.issue,
-// and annotates the post synced from it with the submission's name, which
-// the operator waits for to link the submission to the post.
+// about it. It records the issue on the review's status.issue, then
+// annotates the post synced from it with the submission's name, which the
+// operator waits for to link the submission to the post, and adds the
+// issue to the project of the repository's FeedbackSource with no Status.
+// The last two don't wait on each other.
 //
 // Creating the issue is safe to retry. Before the first attempt the review
 // gets status.issueRequestedAt; every attempt first looks through the
-// issues created in Repository since then for one an app opened with the
-// submission's marker, and records that one instead. The listing it reads
-// is up to date as soon as an issue is created, unlike search. Within one
-// process, an issue created but not yet recorded is also remembered.
+// issues created in Repository since then for one an app opened whose
+// body ends with the submission's marker, and records that one instead.
+// The listing it reads is up to date as soon as an issue is created,
+// unlike search. Within one process, an issue created is also remembered
+// until the cache shows it recorded.
 type IssueWriter struct {
 	Client client.Client
 	GitHub Writer
@@ -133,6 +136,9 @@ type IssueWriter struct {
 	// with the record still finds them, however far behind GitHub's
 	// listing is.
 	created map[types.UID]*github.CreatedIssue
+	// added holds project items added and not yet seen recorded, by review
+	// UID, so a stale cache doesn't add the issue again.
+	added map[types.UID]string
 }
 
 func (w *IssueWriter) now() time.Time {
@@ -156,8 +162,13 @@ func (w *IssueWriter) issueBody(review *v1.SubmissionReview) string {
 		url := strings.ReplaceAll(w.SubmissionURL, "{name}", review.Name)
 		footer = fmt.Sprintf("_Submitted through Datum's feedback service. [View the submission](%s) (staff only)._", url)
 	}
-	return strings.TrimRight(review.Spec.PublicBody, "\n") + "\n\n---\n\n" + footer + "\n" + submissionMarker(review.Name) + "\n"
+	body := markers.ReplaceAllString(review.Spec.PublicBody, "")
+	return strings.TrimRight(body, "\n") + "\n\n---\n\n" + footer + "\n" + submissionMarker(review.Name) + "\n"
 }
+
+// markers matches submission markers, which issueBody strips from a public
+// body so only the footer's can match.
+var markers = regexp.MustCompile(`<!--\s*feedback\.miloapis\.com/submission:[^>]*-->`)
 
 // Reconcile implements reconcile.Reconciler.
 func (w *IssueWriter) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -173,8 +184,18 @@ func (w *IssueWriter) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Res
 		// The cache has the issue now, so the process needn't remember it.
 		w.mu.Lock()
 		delete(w.created, review.UID)
+		if review.Status.Issue.ProjectItem != "" {
+			delete(w.added, review.UID)
+		}
 		w.mu.Unlock()
-		return ctrl.Result{}, w.annotatePost(ctx, &review)
+		// Linking the post doesn't wait for the project: adding to it can
+		// fail for as long as the app lacks Projects write access.
+		err := w.annotatePost(ctx, &review)
+		perr := w.addToProject(ctx, &review)
+		if rl, ok := errors.AsType[*github.RateLimitError](perr); ok && err == nil {
+			return ctrl.Result{RequeueAfter: max(time.Until(rl.RetryAt), time.Second)}, nil
+		}
+		return ctrl.Result{}, errors.Join(err, perr)
 	}
 	org, repo, ok := strings.Cut(w.Repository, "/")
 	if !ok {
@@ -206,14 +227,9 @@ func (w *IssueWriter) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Res
 		writeBacks.WithLabelValues("issue", "failed").Inc()
 		return ctrl.Result{}, err
 	}
-	if p := src.Spec.GitHub.Project; p != nil {
-		if err := w.addToProject(ctx, p, issue); err != nil {
-			return ctrl.Result{}, fmt.Errorf("adding %s to project %s/%d: %w", issue.URL, p.Owner, p.Number, err)
-		}
-	}
-	err = w.applyReview(ctx, &review, map[string]any{"issue": map[string]any{
-		"org": org, "repository": repo, "number": int64(issue.Number), "url": issue.URL,
-	}})
+	err = w.applyReview(ctx, &review, map[string]any{"issue": issueStatus(&v1.SubmissionIssue{
+		Org: org, Repository: repo, Number: issue.Number, URL: issue.URL, ID: issue.ID,
+	})})
 	if errors.Is(err, errGone) {
 		return ctrl.Result{}, nil
 	}
@@ -222,8 +238,21 @@ func (w *IssueWriter) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Res
 	}
 	writeBacks.WithLabelValues("issue", result).Inc()
 	log.Info("Recorded the issue for an approved submission", "submission", review.Name, "issue", issue.URL, "result", result)
-	// The status change triggers annotating the post.
+	// The status change triggers annotating the post and adding the issue
+	// to the project.
 	return ctrl.Result{}, nil
+}
+
+// issueStatus is status.issue as applied.
+func issueStatus(is *v1.SubmissionIssue) map[string]any {
+	out := map[string]any{"org": is.Org, "repository": is.Repository, "number": int64(is.Number), "url": is.URL}
+	if is.ID != "" {
+		out["id"] = is.ID
+	}
+	if is.ProjectItem != "" {
+		out["projectItem"] = is.ProjectItem
+	}
+	return out
 }
 
 // findOrCreate returns the issue created for review: one this process
@@ -245,7 +274,9 @@ func (w *IssueWriter) findOrCreate(ctx context.Context, review *v1.SubmissionRev
 	}
 	marker := submissionMarker(review.Name)
 	for i := range recent {
-		if recent[i].ByBot && strings.Contains(recent[i].Body, marker) {
+		// The marker ends the body write-back writes; the public body
+		// can't carry one (issueBody strips them).
+		if recent[i].ByBot && strings.HasSuffix(strings.TrimRight(recent[i].Body, " \t\r\n"), marker) {
 			return &recent[i], "found", nil
 		}
 	}
@@ -267,18 +298,61 @@ func (w *IssueWriter) findOrCreate(ctx context.Context, review *v1.SubmissionRev
 	return issue, "created", nil
 }
 
-// addToProject adds the issue to the project, through the project owner's
-// installation, with no Status. Adding an issue already there is a no-op.
-func (w *IssueWriter) addToProject(ctx context.Context, p *v1.ProjectRef, issue *github.CreatedIssue) error {
+// addToProject adds the review's recorded issue to its source's project,
+// through the project owner's installation, with no Status, and records
+// the item. Adding an issue already there is a no-op on GitHub.
+func (w *IssueWriter) addToProject(ctx context.Context, review *v1.SubmissionReview) error {
+	is := review.Status.Issue
+	if is.ProjectItem != "" || is.ID == "" {
+		return nil
+	}
+	var src v1.FeedbackSource
+	err := w.Client.Get(ctx, client.ObjectKey{Name: strings.ToLower(is.Org)}, &src)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	p := src.Spec.GitHub.Project
+	if p == nil {
+		return nil
+	}
+	w.mu.Lock()
+	item, ok := w.added[review.UID]
+	w.mu.Unlock()
+	if ok {
+		return w.recordItem(ctx, review, item)
+	}
 	inst, err := w.GitHub.InstallationID(ctx, p.Owner)
 	if err != nil {
 		return err
 	}
 	proj, err := w.GitHub.Project(ctx, inst, p.Owner, p.Number, "")
 	if err != nil {
-		return err
+		return fmt.Errorf("looking up project %s/%d: %w", p.Owner, p.Number, err)
 	}
-	_, err = w.GitHub.AddToProject(ctx, inst, proj.ID, issue.ID)
+	item, err = w.GitHub.AddToProject(ctx, inst, proj.ID, is.ID)
+	if err != nil {
+		return fmt.Errorf("adding %s to project %s/%d: %w", is.URL, p.Owner, p.Number, err)
+	}
+	w.mu.Lock()
+	if w.added == nil {
+		w.added = map[types.UID]string{}
+	}
+	w.added[review.UID] = item
+	w.mu.Unlock()
+	return w.recordItem(ctx, review, item)
+}
+
+// recordItem records the issue's project item on the review.
+func (w *IssueWriter) recordItem(ctx context.Context, review *v1.SubmissionReview, item string) error {
+	added := *review.Status.Issue
+	added.ProjectItem = item
+	err := w.applyReview(ctx, review, map[string]any{"issue": issueStatus(&added)})
+	if errors.Is(err, errGone) {
+		return nil
+	}
 	return err
 }
 
@@ -471,6 +545,9 @@ func (w *VotesWriter) write(ctx context.Context, post *v1.Post, p *v1.ProjectRef
 		return "", err
 	}
 	if err := w.GitHub.SetVotes(ctx, inst, pv.ProjectID, pv.ItemID, proj.VotesFieldID, float64(total)); err != nil {
+		// The field may have been renamed or recreated: look it up again
+		// next time.
+		w.forgetProject(p)
 		return "", err
 	}
 	w.remember(post.Name, total, true)
@@ -490,9 +567,20 @@ func (w *VotesWriter) remember(post string, total int32, wrote bool) {
 	}
 }
 
-// project returns the project's IDs, read once.
+func projectKey(p *v1.ProjectRef) string {
+	return fmt.Sprintf("%s/%d/%s", strings.ToLower(p.Owner), p.Number, p.VotesField)
+}
+
+func (w *VotesWriter) forgetProject(p *v1.ProjectRef) {
+	w.mu.Lock()
+	delete(w.projects, projectKey(p))
+	w.mu.Unlock()
+}
+
+// project returns the project's IDs, read once until a write with them
+// fails.
 func (w *VotesWriter) project(ctx context.Context, inst int64, p *v1.ProjectRef) (*github.Project, error) {
-	k := fmt.Sprintf("%s/%d/%s", strings.ToLower(p.Owner), p.Number, p.VotesField)
+	k := projectKey(p)
 	w.mu.Lock()
 	cached := w.projects[k]
 	w.mu.Unlock()

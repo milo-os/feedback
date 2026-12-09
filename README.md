@@ -270,18 +270,21 @@ Projects write access for them.
   `Feedback`), from `publicTitle` and `publicBody` only. The body ends with
   a footer, linking to the submission in the staff portal when
   `--submission-url` is set (`{name}` is the submission's name), and a
-  hidden `<!-- feedback.miloapis.com/submission: <name> -->` marker. Nothing
-  else about the submission or its submitter goes to GitHub. The issue is
-  added to the project of the repository's `FeedbackSource` with no Status,
-  recorded on the review's `status.issue`, and the post synced from it is
+  hidden `<!-- feedback.miloapis.com/submission: <name> -->` marker as its
+  last line; markers in the public body are stripped. Nothing else about
+  the submission or its submitter goes to GitHub. The issue is recorded on
+  the review's `status.issue` first. Then the post synced from it is
   annotated `feedback.miloapis.com/submission: <name>`, which the operator
-  waits for. The issue type must be among the source's `issueTypes`, so
+  waits for, and the issue is added to the project of the repository's
+  `FeedbackSource` with no Status (`status.issue.projectItem`); neither
+  waits on the other, so a missing Projects permission doesn't hold up
+  the submitter. The issue type must be among the source's `issueTypes`, so
   the post syncs.
 - **Never two issues.** Before its first attempt it records
   `status.issueRequestedAt` on the review. Every attempt first lists the
   issues created in the repository since then, newest first, and records
-  one an app opened with the submission's marker rather than creating
-  another; that listing, unlike search, is current as soon as an issue is
+  one an app opened whose body ends with the submission's marker rather
+  than creating another; that listing, unlike search, is current as soon as an issue is
   created. The process also remembers an issue it created until its
   cache shows it recorded. The review's status is applied as `feedback-sync-writeback`,
   with the resourceVersion it was read at, and so is the post's annotation,
@@ -291,7 +294,9 @@ Projects write access for them.
   the field to the total if it differs (an empty field counts as 0), at
   most once per `--votes-interval` (one minute) per post. A post not on
   the project is left alone. Totals written are remembered, so a restart
-  reads each post's field once.
+  reads each post's field once. The project and field IDs are cached until
+  a write with them fails, so a renamed or recreated field is looked up
+  again.
 - `feedback_sync_writeback_total{kind,result}` counts writes by kind
   (`issue`, `votes`) and result (`created`, `found`, `updated`, `failed`).
 

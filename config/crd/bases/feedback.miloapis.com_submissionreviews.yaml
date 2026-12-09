@@ -181,10 +181,17 @@ spec:
                   Issue is the GitHub issue feedback-sync created for an approved
                   submission. Only feedback-sync writes it.
                 properties:
+                  id:
+                    description: ID is the issue's GraphQL node ID.
+                    type: string
                   number:
                     format: int32
                     type: integer
                   org:
+                    type: string
+                  projectItem:
+                    description: ProjectItem is the issue's item on its source's project,
+                      once added.
                     type: string
                   repository:
                     type: string

@@ -37,6 +37,13 @@ type fakeWriter struct {
 	items  map[string]*float64
 	writes []float64
 	reads  int
+	// addErr fails AddToProject; setErr fails the next SetVotes.
+	addErr, setErr error
+	// projectReads counts Project calls.
+	projectReads int
+	// prefix makes issue IDs unique to the test, for tests whose manager
+	// sees other tests' reviews.
+	prefix string
 	// limit, if set, is returned by every call.
 	limit error
 }
@@ -76,12 +83,15 @@ func (f *fakeWriter) CreateIssue(_ context.Context, _ int64, t *github.IssueTarg
 	}
 	f.creates++
 	n := int32(900 + len(f.issues))
-	is := github.CreatedIssue{ID: fmt.Sprintf("I_%d", n), Number: n, URL: fmt.Sprintf("https://github.com/x/%d", n), Body: body, CreatedAt: time.Now(), ByBot: true}
+	is := github.CreatedIssue{ID: fmt.Sprintf("I_%s%d", f.prefix, n), Number: n, URL: fmt.Sprintf("https://github.com/x/%d", n), Body: body, CreatedAt: time.Now(), ByBot: true}
 	f.issues = append(f.issues, is)
 	return &is, nil
 }
 
 func (f *fakeWriter) Project(_ context.Context, _ int64, owner string, number int32, votesField string) (*github.Project, error) {
+	f.mu.Lock()
+	f.projectReads++
+	f.mu.Unlock()
 	p := &github.Project{ID: fmt.Sprintf("P_%s_%d", owner, number)}
 	if votesField != "" {
 		p.VotesFieldID = "F_" + votesField
@@ -92,6 +102,9 @@ func (f *fakeWriter) Project(_ context.Context, _ int64, owner string, number in
 func (f *fakeWriter) AddToProject(_ context.Context, _ int64, projectID, issueID string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.addErr != nil {
+		return "", f.addErr
+	}
 	f.added = append(f.added, issueID)
 	return "PVTI_" + issueID, nil
 }
@@ -116,6 +129,10 @@ func (f *fakeWriter) SetVotes(_ context.Context, _ int64, projectID, itemID, fie
 	if fieldID != "F_Votes" {
 		return fmt.Errorf("field %s", fieldID)
 	}
+	if err := f.setErr; err != nil {
+		f.setErr = nil
+		return err
+	}
 	f.writes = append(f.writes, votes)
 	return nil
 }
@@ -131,7 +148,9 @@ func approvedReview(t *testing.T, c client.Client, name string) *v1.SubmissionRe
 	r := &v1.SubmissionReview{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: v1.SubmissionReviewSpec{
-			Decision: v1.ReviewDecisionApproved, PublicTitle: "Region selection for VPC attachments", PublicBody: "Let people choose the region.\n",
+			Decision: v1.ReviewDecisionApproved, PublicTitle: "Region selection for VPC attachments",
+			// A marker in the public body is stripped: only the footer's counts.
+			PublicBody: "Let people choose the region.\n<!-- feedback.miloapis.com/submission: someone-else -->\n",
 		},
 	}
 	if err := c.Create(context.Background(), r); err != nil {
@@ -180,11 +199,11 @@ func TestIssueWriter(t *testing.T) {
 	reconcileReview(t, w, name)
 	r = getReview(t, c, name)
 	is := r.Status.Issue
-	if is == nil || is.Org != org || is.Repository != "enhancements" || is.Number != 900 || is.URL != "https://github.com/x/900" {
+	if is == nil || is.Org != org || is.Repository != "enhancements" || is.Number != 900 || is.URL != "https://github.com/x/900" || is.ID != "I_900" || is.ProjectItem != "" {
 		t.Fatalf("status.issue = %+v", is)
 	}
-	if creates, adds := gh.counts(); creates != 1 || adds != 1 {
-		t.Errorf("%d issues created and %d added to the project, want 1 each", creates, adds)
+	if creates, adds := gh.counts(); creates != 1 || adds != 0 {
+		t.Errorf("%d issues created and %d added to the project, want 1 created and recorded first", creates, adds)
 	}
 	body := gh.issues[0].Body
 	for _, want := range []string{"Let people choose the region.\n\n---\n", "[View the submission](https://staff.example/submissions/" + name + ")", submissionMarker(name)} {
@@ -192,12 +211,27 @@ func TestIssueWriter(t *testing.T) {
 			t.Errorf("body %q doesn't have %q", body, want)
 		}
 	}
+	if strings.Contains(body, "someone-else") {
+		t.Errorf("body %q kept the public body's marker", body)
+	}
 	if r.Status.IssueRequestedAt == nil {
 		t.Error("the claim was dropped when the issue was recorded")
 	}
 
-	// The post hasn't synced yet: nothing to annotate. Once it has, it is.
+	// The post hasn't synced yet: nothing to annotate, but the issue goes
+	// on the project. Once the post has synced, it is annotated.
 	reconcileReview(t, w, name)
+	if is := getReview(t, c, name).Status.Issue; is.ProjectItem != "PVTI_I_900" {
+		t.Errorf("status.issue = %+v, want its project item", is)
+	}
+	// A reconcile from a cache that hasn't seen the item yet doesn't add
+	// the issue again.
+	if err := w.addToProject(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	if _, adds := gh.counts(); adds != 1 {
+		t.Errorf("%d adds after a stale reconcile, want 1", adds)
+	}
 	post := &v1.Post{ObjectMeta: metav1.ObjectMeta{Name: v1.PostName(org, "enhancements", 900)}}
 	if err := c.Create(context.Background(), post); err != nil {
 		t.Fatal(err)
@@ -265,17 +299,60 @@ func TestIssueWriterRetries(t *testing.T) {
 		t.Errorf("status.issue = %+v, want the issue created before", is)
 	}
 
-	// An issue someone else opened with the marker isn't taken for it.
+	// An issue a person opened with the marker isn't taken for it, nor is
+	// an app's issue that only quotes the marker.
 	other := uniq(t) + "-b"
 	approvedReview(t, c, other)
 	gh.mu.Lock()
-	gh.issues = append(gh.issues, github.CreatedIssue{ID: "I_person", Number: 1, Body: submissionMarker(other), CreatedAt: time.Now().Add(time.Hour)})
+	gh.issues = append(gh.issues,
+		github.CreatedIssue{ID: "I_person", Number: 1, Body: submissionMarker(other), CreatedAt: time.Now().Add(time.Hour)},
+		github.CreatedIssue{ID: "I_quoted", Number: 2, Body: submissionMarker(other) + "\nmore text", CreatedAt: time.Now().Add(time.Hour), ByBot: true},
+	)
 	gh.mu.Unlock()
 	w = newWriter(c)
 	reconcileReview(t, w, other)
 	reconcileReview(t, w, other)
-	if is := getReview(t, c, other).Status.Issue; is == nil || is.Number == 1 {
+	if is := getReview(t, c, other).Status.Issue; is == nil || is.Number == 1 || is.Number == 2 {
 		t.Errorf("status.issue = %+v, want an issue it created", is)
+	}
+}
+
+// TestIssueWriterProjectFailing: while adding to the project fails, as
+// without Projects write access, the issue is still recorded and its post
+// linked; the issue goes on the project once that works.
+func TestIssueWriterProjectFailing(t *testing.T) {
+	c := milo(t)
+	src := sweepSource(t, c)
+	org := src.Spec.GitHub.Org
+	gh := &fakeWriter{addErr: errors.New("Resource not accessible by integration")}
+	w := &IssueWriter{Client: c, GitHub: gh, Repository: org + "/enhancements", IssueType: "Feedback"}
+	name := uniq(t)
+	approvedReview(t, c, name)
+	reconcileReview(t, w, name) // the claim
+	reconcileReview(t, w, name) // the issue
+	is := getReview(t, c, name).Status.Issue
+	if is == nil {
+		t.Fatal("the issue wasn't recorded")
+	}
+	post := &v1.Post{ObjectMeta: metav1.ObjectMeta{Name: v1.PostName(org, "enhancements", is.Number)}}
+	if err := c.Create(context.Background(), post); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: name}}); err == nil {
+		t.Error("Reconcile succeeded with the project add failing")
+	}
+	if got := getPost(t, c, post.Name).Annotations[v1.FromSubmissionAnnotation]; got != name {
+		t.Errorf("annotation = %q, want %q while the project fails", got, name)
+	}
+	gh.mu.Lock()
+	gh.addErr = nil
+	gh.mu.Unlock()
+	reconcileReview(t, w, name)
+	if is := getReview(t, c, name).Status.Issue; is.ProjectItem == "" {
+		t.Errorf("status.issue = %+v, want it on the project", is)
+	}
+	if creates, adds := gh.counts(); creates != 1 || adds != 1 {
+		t.Errorf("%d creates and %d adds, want 1 each", creates, adds)
 	}
 }
 
@@ -399,6 +476,25 @@ func TestVotesWriter(t *testing.T) {
 		t.Errorf("RequeueAfter = %v, want GitHub's retry time", res.RequeueAfter)
 	}
 
+	// A failed write looks the project up again next time, in case the
+	// field was renamed or recreated.
+	gh.mu.Lock()
+	gh.limit, gh.setErr = nil, errors.New("Could not resolve to a node with the global id of 'F_Votes'")
+	before := gh.projectReads
+	gh.mu.Unlock()
+	if _, err := w.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: same}}); err == nil {
+		t.Fatal("Reconcile succeeded with SetVotes failing")
+	}
+	reconcile(same)
+	gh.mu.Lock()
+	if n := gh.projectReads - before; n != 1 {
+		t.Errorf("project looked up %d times after the failed write, want 1", n)
+	}
+	gh.mu.Unlock()
+	if got := writes(); got[len(got)-1] != 13 {
+		t.Errorf("writes = %v, want 13 after the retry", got)
+	}
+
 	// A source without a votes field is left alone.
 	gh.mu.Lock()
 	gh.limit, gh.reads = nil, 0
@@ -429,7 +525,7 @@ func TestWriteBackInAManager(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gh := &fakeWriter{items: map[string]*float64{org + "/enhancements#7": nil}}
+	gh := &fakeWriter{items: map[string]*float64{org + "/enhancements#7": nil}, prefix: org + "-"}
 	if err := (&IssueWriter{Client: mgr.GetClient(), GitHub: gh, Repository: org + "/enhancements", IssueType: "Feedback"}).SetupWithManager(mgr); err != nil {
 		t.Fatal(err)
 	}
@@ -453,14 +549,26 @@ func TestWriteBackInAManager(t *testing.T) {
 	if err := c.Create(ctx, &v1.Post{ObjectMeta: metav1.ObjectMeta{Name: post}}); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "the post is annotated", func() error {
+	eventually(t, "the post is annotated and the issue on the project", func() error {
 		if got := getPost(t, c, post).Annotations[v1.FromSubmissionAnnotation]; got != name {
 			return fmt.Errorf("annotation %q", got)
 		}
+		if is := getReview(t, c, name).Status.Issue; is.ProjectItem == "" {
+			return errors.New("not on the project")
+		}
 		return nil
 	})
-	if creates, adds := gh.counts(); creates != 1 || adds != 1 {
-		t.Errorf("%d issues created and %d added to the project, want 1 each", creates, adds)
+	// The manager sees other tests' reviews too: count this one's issue.
+	gh.mu.Lock()
+	mine := 0
+	for _, id := range gh.added {
+		if id == issue.ID {
+			mine++
+		}
+	}
+	gh.mu.Unlock()
+	if mine != 1 {
+		t.Errorf("the issue was added to the project %d times, want 1", mine)
 	}
 
 	votes := votesPost(t, c, org, 7, 0)
