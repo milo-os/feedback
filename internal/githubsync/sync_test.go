@@ -84,9 +84,13 @@ type fakeGitHub struct {
 	unindexed map[string]bool
 	searchErr error
 	// fail makes Issue fail for these keys, as GitHub does when it is down.
-	fail     map[string]error
-	searches int
-	rate     *github.RateLimit
+	fail map[string]error
+	// failIssue makes only Issue fail for these keys, not summaries.
+	failIssue map[string]error
+	// summaryErr makes IssueSummaries fail.
+	summaryErr error
+	searches   int
+	rate       *github.RateLimit
 	// projectRate is the rate limit of the project owner's installation.
 	projectRate *github.RateLimit
 	// noProjectInstallation makes InstallationID fail, as when the app isn't
@@ -146,6 +150,9 @@ func (f *fakeGitHub) Issue(_ context.Context, installationID int64, owner, repo 
 		return nil, fmt.Errorf("no installation")
 	}
 	if err := f.fail[key(owner, repo, number)]; err != nil {
+		return nil, err
+	}
+	if err := f.failIssue[key(owner, repo, number)]; err != nil {
 		return nil, err
 	}
 	is, ok := f.issues[key(owner, repo, number)]
@@ -266,6 +273,9 @@ func (f *fakeGitHub) IssueSummaries(_ context.Context, installationID int64, ref
 	defer f.mu.Unlock()
 	if installationID == 0 {
 		return nil, fmt.Errorf("no installation")
+	}
+	if f.summaryErr != nil {
+		return nil, f.summaryErr
 	}
 	out := make([]*github.IssueSummary, len(refs))
 	for start := 0; start < len(refs); start += 100 {

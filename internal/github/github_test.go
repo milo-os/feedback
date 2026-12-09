@@ -822,15 +822,16 @@ func TestRepositories(t *testing.T) {
 	}
 }
 
-// TestThumbsUp pages through an issue's 👍, oldest first, leaving out
-// deleted accounts.
+// TestThumbsUp pages through an issue's 👍 newest first, so a long list
+// keeps the newest, returns them oldest first, and leaves out deleted
+// accounts.
 func TestThumbsUp(t *testing.T) {
 	f, app := newFake(t)
 	at := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 	var afters []any
 	f.graphql = func(w http.ResponseWriter, q string, vars map[string]any) {
-		if !strings.Contains(q, "content: THUMBS_UP") {
-			t.Errorf("query doesn't ask for 👍: %s", q)
+		if !strings.Contains(q, "content: THUMBS_UP") || !strings.Contains(q, "direction: DESC") {
+			t.Errorf("query doesn't ask for 👍 newest first: %s", q)
 		}
 		if vars["repo"] == "gone" {
 			respond(w, map[string]any{"data": map[string]any{"repository": nil},
@@ -839,14 +840,14 @@ func TestThumbsUp(t *testing.T) {
 		}
 		afters = append(afters, vars["after"])
 		page := map[string]any{"hasNextPage": vars["after"] == nil, "endCursor": "c1"}
-		user := map[string]any{"login": "ada"}
+		user, when := map[string]any{"login": "grace"}, at.Add(time.Hour)
 		if vars["after"] != nil {
-			user = map[string]any{"login": "grace"}
+			user, when = map[string]any{"login": "ada"}, at
 		}
 		respond(w, map[string]any{"data": map[string]any{"repository": map[string]any{"issue": map[string]any{
 			"number": 9, "repository": map[string]any{"name": "enhancements", "owner": map[string]any{"login": "datum-cloud"}},
 			"reactions": map[string]any{"totalCount": 3, "pageInfo": page, "nodes": []any{
-				map[string]any{"createdAt": at.Format(time.RFC3339), "user": user},
+				map[string]any{"createdAt": when.Format(time.RFC3339), "user": user},
 				map[string]any{"createdAt": at.Format(time.RFC3339), "user": nil},
 			}},
 		}}}})
@@ -858,7 +859,7 @@ func TestThumbsUp(t *testing.T) {
 	if len(afters) != 2 || afters[0] != nil || afters[1] != "c1" {
 		t.Errorf("pages after %v, want nil then c1", afters)
 	}
-	want := []Reaction{{Login: "ada", At: at}, {Login: "grace", At: at}}
+	want := []Reaction{{Login: "ada", At: at}, {Login: "grace", At: at.Add(time.Hour)}}
 	if got.Total != 3 || !slices.Equal(got.Users, want) || got.Ref.Number != 9 {
 		t.Errorf("ThumbsUp() = %+v, want 3 in all and %v", got, want)
 	}

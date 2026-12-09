@@ -2,6 +2,8 @@ package githubsync
 
 import (
 	"context"
+	"errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"slices"
 	"strings"
 	"testing"
@@ -300,5 +302,95 @@ func TestSyncReactionsOnlyToItsPost(t *testing.T) {
 	}
 	if p := getPost(t, c, old.Name); p.Status.Votes.GitHub != 0 {
 		t.Errorf("the new post got the old one's reactions: %+v", p.Status.Votes)
+	}
+}
+
+// TestReactionsSkipStalePosts: the 👍 sweep reads no reactors for a post
+// whose issue isn't public any more, nor for one whose re-sync failed,
+// since their logins would go on a post everyone can read.
+func TestReactionsSkipStalePosts(t *testing.T) {
+	c := milo(t)
+	gh := newFakeGitHub()
+	src := sweepSource(t, c)
+	s := newSyncer(c, gh)
+	r := &SourceReconciler{Client: c, Syncer: s}
+	private := sweepIssue(t, src, "enhancements", 1)
+	stale := sweepIssue(t, src, "enhancements", 2)
+	for _, is := range []*github.Issue{private, stale} {
+		gh.put(is)
+		syncIssue(t, s, src, is, Created)
+	}
+	// The repository goes private, and the other issue changes while
+	// GitHub is failing reads of it, so its re-sync fails.
+	private.Visibility = "private"
+	stale.Title, stale.UpdatedAt = "Renamed", stale.UpdatedAt.Add(time.Minute)
+	for _, is := range []*github.Issue{private, stale} {
+		gh.put(is)
+		gh.setReactions(is, "ada")
+	}
+	gh.failIssue = map[string]error{key(stale.Org, stale.Repo, stale.Number): errors.New("GitHub is down")}
+
+	_, err := r.SweepReactions(context.Background(), src)
+	if _, ok := errors.AsType[*ItemsFailedError](err); !ok {
+		t.Fatalf("SweepReactions() = %v, want the failed re-sync", err)
+	}
+	if got := gh.takeThumbsUpReads(); len(got) != 0 {
+		t.Errorf("reactors read for %v, want none", got)
+	}
+	var gone v1.Post
+	if err := c.Get(context.Background(), client.ObjectKey{Name: v1.PostName(private.Org, private.Repo, private.Number)}, &gone); !apierrors.IsNotFound(err) {
+		t.Errorf("private post: %v, want it removed", err)
+	}
+	if v := getPost(t, c, v1.PostName(stale.Org, stale.Repo, stale.Number)).Status.Votes; v.GitHub != 0 || len(v.GitHubReactions) != 0 {
+		t.Errorf("votes = %+v, want none until the post re-syncs", v)
+	}
+
+	// Once it re-syncs, its reactors are read.
+	gh.failIssue = nil
+	if _, err := r.SweepReactions(context.Background(), src); err != nil {
+		t.Fatal(err)
+	}
+	if got := gh.takeThumbsUpReads(); !slices.Equal(got, []string{key(stale.Org, stale.Repo, stale.Number)}) {
+		t.Errorf("reactors read for %v, want the re-synced post's", got)
+	}
+}
+
+// TestReactionsSweepRetriesAlone: a 👍 sweep that failed is retried on its
+// own, without bringing a search forward each time.
+func TestReactionsSweepRetriesAlone(t *testing.T) {
+	c := milo(t)
+	gh := newFakeGitHub()
+	src := sweepSource(t, c)
+	s, clk := clockedSyncer(c, gh)
+	r := &SourceReconciler{Client: c, Syncer: s, Interval: 10 * time.Minute, ReactionsInterval: 30 * time.Minute, Retry: time.Minute}
+	gh.put(sweepIssue(t, src, "enhancements", 1))
+	reconcileSource(t, r, src)
+
+	clk.add(30 * time.Minute)
+	gh.summaryErr = errors.New("GitHub is down")
+	res, got := reconcileSource(t, r, src)
+	if res.RequeueAfter != time.Minute {
+		t.Fatalf("after a failed 👍 sweep: RequeueAfter = %v, want the retry", res.RequeueAfter)
+	}
+	searches, last := gh.searches, got.Status.LastReconcile
+	for i := 1; i <= 3; i++ {
+		clk.add(time.Minute)
+		if i == 3 {
+			gh.summaryErr = nil
+		}
+		res, got = reconcileSource(t, r, src)
+		if gh.searches != searches || !got.Status.LastReconcile.CompletedAt.Equal(&last.CompletedAt) {
+			t.Errorf("retry %d searched: %d searches, want %d", i, gh.searches, searches)
+		}
+	}
+	if lr := got.Status.Sweeps.LastReactions; lr == nil || !lr.CompletedAt.Time.Equal(clk.now()) {
+		t.Errorf("lastReactions = %+v, want the retry that worked", lr)
+	}
+	if res.RequeueAfter != 7*time.Minute {
+		t.Errorf("RequeueAfter = %v, want the next search sweep", res.RequeueAfter)
+	}
+	ready := meta.FindStatusCondition(got.Status.Conditions, v1.FeedbackSourceConditionReady)
+	if ready == nil || ready.Status != metav1.ConditionTrue || ready.Message != "👍 sweep: 1 open posts checked" {
+		t.Errorf("Ready = %+v", ready)
 	}
 }

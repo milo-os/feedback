@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -804,4 +805,69 @@ func TestSourceStatusPinned(t *testing.T) {
 			t.Errorf("the new source has the old one's lastWebhookAt %v", got.Status.LastWebhookAt)
 		}
 	})
+}
+
+// TestSweepSearchesAgainAfterRefusals: when GitHub leaves issues out of an
+// incremental search, the next one searches the same window again.
+func TestSweepSearchesAgainAfterRefusals(t *testing.T) {
+	c := milo(t)
+	gh := newFakeGitHub()
+	src := sweepSource(t, c)
+	s, clk := clockedSyncer(c, gh)
+	r := &SourceReconciler{Client: c, Syncer: s, Interval: 10 * time.Minute, ReactionsInterval: time.Hour}
+	gh.put(sweepIssue(t, src, "enhancements", 1))
+	_, got := reconcileSource(t, r, src)
+	first := got.Status.Sweeps.UpdatedSince.Time
+
+	clk.add(10 * time.Minute)
+	gh.searchErr = &github.IncompleteError{Missing: 1}
+	_, got = reconcileSource(t, r, src)
+	if us := got.Status.Sweeps.UpdatedSince.Time; !us.Equal(first) {
+		t.Errorf("after a refused search: updatedSince = %v, want it held at %v", us, first)
+	}
+
+	clk.add(10 * time.Minute)
+	gh.searchErr = nil
+	_, got = reconcileSource(t, r, src)
+	if us := got.Status.Sweeps.UpdatedSince.Time; !us.Equal(clk.now()) {
+		t.Errorf("after a complete search: updatedSince = %v, want %v", us, clk.now())
+	}
+	q := gh.queries[len(gh.queries)-1]
+	if want := "updated:>=" + first.Add(-r.overlap()).UTC().Format("2006-01-02T15:04:05"); !strings.Contains(q, want) {
+		t.Errorf("query %q, want it to search from %s", q, want)
+	}
+}
+
+// TestSweepRetriesUnreadPosts: an issue that no longer matches, whose post
+// couldn't be read, is retried by the next incremental sweep.
+func TestSweepRetriesUnreadPosts(t *testing.T) {
+	c := milo(t)
+	gh := newFakeGitHub()
+	src := sweepSource(t, c)
+	s := newSyncer(c, gh)
+	is := sweepIssue(t, src, "enhancements", 1)
+	gh.put(is)
+	syncIssue(t, s, src, is, Created)
+	name := v1.PostName(is.Org, is.Repo, is.Number)
+	wc, err := client.NewWithWatch(envCfg.Config, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Reader = interceptor.NewClient(wc, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if key.Name == name {
+				return errors.New("the API server is unhappy")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	r := &SourceReconciler{Client: c, Syncer: s}
+	is.Labels, is.IssueType, is.UpdatedAt = nil, "", is.UpdatedAt.Add(time.Minute)
+	gh.put(is)
+
+	_, err = r.SweepUpdated(context.Background(), src, is.UpdatedAt.Add(-time.Hour), nil)
+	failed, ok := errors.AsType[*ItemsFailedError](err)
+	if !ok || !slices.Contains(failed.Retry, v1.RetryIssue{Repository: is.Repo, Number: is.Number}) {
+		t.Errorf("SweepUpdated() = %v, want the issue on the retry list", err)
+	}
 }
