@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs feedback in the Milo in the test-infra kind cluster and runs the
-# operator, feedback-uploads and MinIO next to it (task e2e:deploy). Safe to
-# run again.
+# operator, feedback-uploads, feedback-sync, feedback-webhook, MinIO, NATS and
+# the fake GitHub next to it (task e2e:deploy). Safe to run again.
 #
 #   1. In Milo: the CRDs, RBAC for feedback's components, the e2e users and
 #      their roles (config/overlays/e2e/milo, hack/e2e/iam-rbac.sh).
@@ -15,6 +15,7 @@ INFRA_KUBECONFIG="${INFRA_KUBECONFIG:-.test-infra/kubeconfig}"
 MILO_KUBECONFIG="${MILO_KUBECONFIG:-test/e2e/kubeconfig-milo}"
 OVERLAY="${OVERLAY:-config/overlays/e2e}"
 IMAGE="${IMAGE:-ghcr.io/milo-os/feedback:e2e}"
+FAKE_GITHUB_IMAGE="${FAKE_GITHUB_IMAGE:-ghcr.io/milo-os/feedback-fake-github:e2e}"
 k() { kubectl --kubeconfig "$INFRA_KUBECONFIG" "$@"; }
 m() { kubectl --kubeconfig "$MILO_KUBECONFIG" "$@"; }
 webhooks='.kind == "MutatingWebhookConfiguration" or .kind == "ValidatingWebhookConfiguration"'
@@ -56,12 +57,24 @@ k apply -f "$OVERLAY/namespace.yaml"
 k -n milo-system get secret milo-apiserver-tls -o jsonpath='{.data.ca\.crt}' | base64 -d > "${TMPDIR:-/tmp}/feedback-e2e-milo-ca.crt"
 k -n feedback-system create configmap milo-ca --from-file=ca.crt="${TMPDIR:-/tmp}/feedback-e2e-milo-ca.crt" \
   --dry-run=client -o yaml | k apply -f -
+# The GitHub App feedback-sync and feedback-webhook use against the fake
+# GitHub: app ID 1, a throwaway key, and a webhook secret. Made once.
+if ! k -n feedback-system get secret feedback-github-app >/dev/null 2>&1; then
+  key=$(mktemp)
+  openssl genrsa -out "$key" 2048 2>/dev/null
+  k -n feedback-system create secret generic feedback-github-app \
+    --from-literal=app-id=1 --from-file=private-key="$key" --from-literal=webhook-secret=e2e-webhook-secret
+  rm -f "$key"
+fi
 # cert-manager's webhook can lag its rollout on a new cluster.
 # A Job's template can't change; it is only there to make the bucket once.
-k -n feedback-system delete job minio-bucket --ignore-not-found >/dev/null
+k -n feedback-system delete job minio-bucket nats-streams --ignore-not-found >/dev/null
 until k apply -k "$OVERLAY"; do echo "  retrying in 5s"; sleep 5; done
 k -n feedback-system set image deployment/feedback-operator operator="$IMAGE" >/dev/null
 k -n feedback-system set image deployment/feedback-uploads uploads="$IMAGE" >/dev/null
+k -n feedback-system set image deployment/feedback-sync sync="$IMAGE" >/dev/null
+k -n feedback-system set image deployment/feedback-webhook webhook="$IMAGE" >/dev/null
+k -n feedback-system set image deployment/fake-github fake-github="$FAKE_GITHUB_IMAGE" >/dev/null
 
 echo "➤ Attachments bucket in MinIO"
 k -n feedback-system rollout status deployment/minio --timeout=180s
@@ -75,6 +88,13 @@ if ! k -n feedback-system rollout status deployment/feedback-uploads --timeout=1
   echo "⚠️  feedback-uploads isn't ready; its last log lines:" >&2
   k -n feedback-system logs deployment/feedback-uploads --tail=5 >&2 || true
 fi
+
+echo "➤ NATS, the fake GitHub, feedback-webhook and feedback-sync"
+k -n feedback-system rollout status deployment/nats --timeout=180s
+k -n feedback-system wait --for=condition=Complete job/nats-streams --timeout=180s
+k -n feedback-system rollout status deployment/fake-github --timeout=180s
+k -n feedback-system rollout status deployment/feedback-webhook --timeout=180s
+k -n feedback-system rollout status deployment/feedback-sync --timeout=180s
 
 echo "➤ Admission webhooks in Milo"
 CA=$(k -n feedback-system get secret feedback-e2e-ca -o jsonpath='{.data.ca\.crt}')

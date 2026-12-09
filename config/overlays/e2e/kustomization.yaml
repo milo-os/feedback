@@ -15,8 +15,10 @@
 #     configurations it registers in Milo.
 #   - Attachments live in MinIO in this namespace, through the s3-attachments
 #     component.
-#   - No feedback-sync: there is no GitHub App here. The tests write posts
-#     with sync's identity instead.
+#   - GitHub is test/fakegithub (github.yaml), with feedback-webhook and a
+#     plain JetStream server, so feedback-sync runs too: one replica, with
+#     write-back to the fake org's enhancements repository, and a 20s 👍
+#     sweep, since reactions send no webhook.
 #   - One replica each, and a 30s submission window so the rate limit test
 #     doesn't wait 10 minutes. The limit itself is the default.
 apiVersion: kustomize.config.k8s.io/v1beta1
@@ -30,6 +32,7 @@ resources:
   - certificates.yaml
   - milo-kubeconfig.yaml
   - minio.yaml
+  - github.yaml
 
 components:
   - ../../components/s3-attachments
@@ -51,7 +54,54 @@ patches:
     patch: |-
       - op: replace
         path: /spec/replicas
-        value: 0
+        value: 1
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --github-api-url=http://fake-github.feedback-system.svc.cluster.local:8080
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --nats-url=nats://nats.feedback-system.svc.cluster.local:4222
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --reactions-sweep-interval=20s
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --write-back
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --write-back-repository=feedback-e2e/enhancements
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --submission-url=https://staff.example.test/feedback/submissions/{name}
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --votes-interval=5s
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --zap-log-level=debug
+  - target:
+      kind: Deployment
+      name: feedback-sync
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: feedback-sync
+      spec:
+        template:
+          spec:
+            containers:
+              - name: sync
+                volumeMounts:
+                  - {name: milo-kubeconfig, mountPath: /etc/kubernetes/milo, readOnly: true}
+                  - {name: milo-ca, mountPath: /etc/kubernetes/pki/trust, readOnly: true}
+            volumes:
+              - name: milo-kubeconfig
+                secret:
+                  secretName: feedback-sync-milo-kubeconfig
+              - name: milo-ca
+                configMap:
+                  name: milo-ca
   - target:
       kind: Deployment
       name: feedback-operator
