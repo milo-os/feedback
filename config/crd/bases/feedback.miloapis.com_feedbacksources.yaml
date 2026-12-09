@@ -72,6 +72,12 @@ spec:
                       discussionCategory:
                         type: string
                       repository:
+                        description: |-
+                          Repository is in the source's org, and must make a valid object name
+                          as for MilestoneSource: changelog entries are named
+                          "<org>.<repository>.<number>".
+                        maxLength: 100
+                        pattern: ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$
                         type: string
                     required:
                     - discussionCategory
@@ -121,6 +127,14 @@ spec:
                       become releases.
                     properties:
                       repository:
+                        description: |-
+                          Repository is in the source's org. Releases are named
+                          "<org>.<repository>.<number>", so it must make a valid object name:
+                          letters, digits and hyphens, in parts separated by dots, each
+                          starting and ending with a letter or digit. The org's ".github"
+                          repository can't be used.
+                        maxLength: 100
+                        pattern: ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$
                         type: string
                     required:
                     - repository

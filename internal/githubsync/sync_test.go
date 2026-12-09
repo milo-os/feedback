@@ -120,6 +120,20 @@ type fakeGitHub struct {
 	thumbsUpReads []string
 	// projectReads are the IDs ProjectItems was asked for, per call.
 	projectReads [][]string
+	// milestones and discussions are what the fake has, by key.
+	milestones  map[string]*github.Milestone
+	discussions map[string]*github.Discussion
+	// listedMilestones are what Milestones returns for these keys instead
+	// of the milestone, as when a listing was read before a change.
+	listedMilestones map[string]github.Milestone
+	// repoVisibility is the visibility of repositories with no issues in
+	// the fake, by "org/repo" in lower case. DiscussionCategory treats a
+	// repository missing here as public.
+	repoVisibility map[string]string
+	// milestoneReads and discussionReads are the keys read directly.
+	milestoneReads, discussionReads []string
+	// listings counts Milestones and DiscussionCategory calls.
+	listings int
 	// repoMoves are repositories GitHub answers for from another name, as
 	// when one was renamed, keyed "org/repo" in lower case.
 	repoMoves map[string]github.RepositoryRef
@@ -128,7 +142,8 @@ type fakeGitHub struct {
 }
 
 func newFakeGitHub() *fakeGitHub {
-	return &fakeGitHub{issues: map[string]*github.Issue{}, projects: map[string][]github.ProjectItem{}, unindexed: map[string]bool{}, fail: map[string]error{}, reactions: map[string][]github.Reaction{}}
+	return &fakeGitHub{issues: map[string]*github.Issue{}, projects: map[string][]github.ProjectItem{}, unindexed: map[string]bool{}, fail: map[string]error{}, reactions: map[string][]github.Reaction{},
+		milestones: map[string]*github.Milestone{}, discussions: map[string]*github.Discussion{}, listedMilestones: map[string]github.Milestone{}, repoVisibility: map[string]string{}}
 }
 
 func key(org, repo string, n int32) string {
@@ -328,6 +343,9 @@ func (f *fakeGitHub) Repositories(_ context.Context, installationID int64, refs 
 				out[i] = &github.Repository{Ref: github.RepositoryRef{Org: is.Org, Repo: is.Repo}, Visibility: is.Visibility}
 				break
 			}
+		}
+		if v, ok := f.repoVisibility[strings.ToLower(at.Org+"/"+at.Repo)]; ok && out[i] == nil {
+			out[i] = &github.Repository{Ref: at, Visibility: v}
 		}
 	}
 	f.repoReads = append(f.repoReads, read)

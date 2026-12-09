@@ -130,11 +130,23 @@ type ProjectRef struct {
 
 // MilestoneSource is the repository whose milestones become releases.
 type MilestoneSource struct {
+	// Repository is in the source's org. Releases are named
+	// "<org>.<repository>.<number>", so it must make a valid object name:
+	// letters, digits and hyphens, in parts separated by dots, each
+	// starting and ending with a letter or digit. The org's ".github"
+	// repository can't be used.
+	// +kubebuilder:validation:MaxLength=100
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$`
 	Repository string `json:"repository"`
 }
 
 // ChangelogSource is the discussion category that becomes changelog entries.
 type ChangelogSource struct {
+	// Repository is in the source's org, and must make a valid object name
+	// as for MilestoneSource: changelog entries are named
+	// "<org>.<repository>.<number>".
+	// +kubebuilder:validation:MaxLength=100
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$`
 	Repository         string `json:"repository"`
 	DiscussionCategory string `json:"discussionCategory"`
 }
