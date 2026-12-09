@@ -10,8 +10,9 @@ spec:
         its SubmissionReview (staff-only) and starts it in PendingReview.
       - staff-user rejects one: the reviewer webhook records who decided, the
         reason reaches the submitter.
-      - staff-user approves one: it waits for feedback-sync's post, then links
-        it and has the submitter vote on and follow it.
+      - staff-user approves one: feedback-sync creates its issue in the fake
+        GitHub and syncs the post back; the operator links it and has the
+        submitter vote on and follow it.
   steps:
     - name: send
       try:
@@ -42,11 +43,16 @@ spec:
             shell: bash
             content: |
               . ../lib.sh
+              n=$(jget submissionreview e2e-sub-approve '{.status.issue.number}' 2>/dev/null || true)
+              if [ -n "$n" ]; then
+                cleanup_posts "$GH_ORG.enhancements.$n"
+                fake_connect
+                fake DELETE "/_fake/repos/$GH_ORG/enhancements/issues/$n" >/dev/null || true
+              fi
               for s in e2e-sub-reject e2e-sub-approve; do
                 milo delete submissions.feedback.miloapis.com $s --ignore-not-found --wait=false || true
                 milo delete submissionreviews.feedback.miloapis.com $s --ignore-not-found --wait=false || true
               done
-              cleanup_posts e2e-sub-approved-post
 
     - name: reject
       try:
@@ -76,13 +82,13 @@ spec:
               expect 200 "staff-user approves" staff-user PATCH "$(url platform submissionreviews/e2e-sub-approve)" \
                 '{"spec":{"decision":"Approved","publicTitle":"An approved idea","publicBody":"From the e2e tests."}}'
               eventually 60 "submission is Approved" is Approved jget submission e2e-sub-approve '{.status.phase}'
-              eventually 60 "review waits for the post" is "False WaitingForPost" jget submissionreview e2e-sub-approve '{range .status.conditions[?(@.type=="Applied")]}{.status} {.reason}{end}'
 
-              # feedback-sync creates the issue and syncs its post.
-              expect 201 "sync creates the post for the submission" sync POST "$(url platform posts)" \
-                '{"apiVersion":"feedback.miloapis.com/v1alpha1","kind":"Post","metadata":{"name":"e2e-sub-approved-post","annotations":{"feedback.miloapis.com/submission":"e2e-sub-approve"}},"spec":{}}'
-              eventually 60 "submission links the post" is e2e-sub-approved-post jget submission e2e-sub-approve '{.status.postRef.name}'
-              eventually 60 "submitter votes on the post" jget vote e2e-sub-approved-post.test-user '{.metadata.name}'
-              eventually 60 "submitter follows the post" is submitted jget subscription e2e-sub-approved-post.test-user '{.spec.reason}'
+              # feedback-sync creates the issue in the fake GitHub, which
+              # sends the webhook its post syncs from (see write-back).
+              eventually 90 "feedback-sync records the issue" has jget submissionreview e2e-sub-approve '{.status.issue.number}'
+              p=$GH_ORG.enhancements.$(jget submissionreview e2e-sub-approve '{.status.issue.number}')
+              eventually 90 "submission links the post" is "$p" jget submission e2e-sub-approve '{.status.postRef.name}'
+              eventually 60 "submitter votes on the post" jget vote "$p.test-user" '{.metadata.name}'
+              eventually 60 "submitter follows the post" is submitted jget subscription "$p.test-user" '{.spec.reason}'
               eventually 60 "review is applied" is "true True" jget submissionreview e2e-sub-approve '{.status.applied} {.status.conditions[?(@.type=="Applied")].status}'
-              eventually 60 "the post counts the vote" is 1 jget post e2e-sub-approved-post '{.status.votes.total}'
+              eventually 60 "the post counts the vote" is 1 jget post "$p" '{.status.votes.total}'

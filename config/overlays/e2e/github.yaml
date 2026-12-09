@@ -33,21 +33,27 @@ spec:
           image: ghcr.io/milo-os/feedback-fake-github:e2e
           imagePullPolicy: IfNotPresent
           args:
-            - --addr=:8080
+            - --listen=:8080
             - --app-id=1
+            - --app-slug=feedback-e2e
             - --webhook-url=http://feedback-webhook.feedback-system.svc.cluster.local:8080/webhook
             - --webhook-secret-file=/etc/feedback/github/webhook-secret
+            - --seed=/etc/fake-github/seed.yaml
           ports:
             - {containerPort: 8080, name: http}
           readinessProbe:
-            httpGet: {path: /_fake/healthz, port: http}
+            httpGet: {path: /healthz, port: http}
             periodSeconds: 2
           volumeMounts:
             - {name: github-app, mountPath: /etc/feedback/github, readOnly: true}
+            - {name: seed, mountPath: /etc/fake-github, readOnly: true}
       volumes:
         - name: github-app
           secret:
             secretName: feedback-github-app
+        - name: seed
+          configMap:
+            name: fake-github-seed
 ---
 apiVersion: v1
 kind: Service

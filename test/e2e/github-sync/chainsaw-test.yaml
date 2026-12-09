@@ -1,0 +1,81 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: github-sync
+spec:
+  description: |
+    Issues in the fake GitHub become posts through the real path: the fake
+    sends a webhook, feedback-webhook queues it on JetStream, and
+    feedback-sync reads the issue back and writes its post.
+
+      - An issue of a selected type becomes a post; edits reach it.
+      - Its project Status sets the post's state and delivery stage.
+      - 👍 reactions, which send no webhook, arrive with the 👍 sweep.
+      - A hiding label removes the post; so does making its repository
+        private. An issue in a private repository never becomes one.
+  steps:
+    - name: issue-to-post
+      try:
+        - script:
+            shell: bash
+            content: |
+              . ../lib.sh
+              fake_connect
+              fgh_repo gh-sync
+              fgh "issue 1" PUT "/_fake/repos/$GH_ORG/gh-sync/issues/1" \
+                '{"title":"Wildcard hostnames","body":"Let me use *.example.com.","type":"Feedback","labels":["Build"]}'
+              fgh_flush
+              p=$(fgh_post gh-sync 1)
+              eventually 60 "post $p is synced" is "Wildcard hostnames" jget post "$p" '{.status.title}'
+              is build jget post "$p" '{.status.categories[0]}' || fail "categories: $(jget post "$p" '{.status.categories}')"
+              is open jget post "$p" '{.status.github.state}' || fail "github: $(jget post "$p" '{.status.github}')"
+              fgh "retitle issue 1" PATCH "/_fake/repos/$GH_ORG/gh-sync/issues/1" '{"title":"Wildcard hostnames for load balancers"}'
+              eventually 60 "the edit reaches the post" is "Wildcard hostnames for load balancers" jget post "$p" '{.status.title}'
+      cleanup:
+        - script:
+            shell: bash
+            content: |
+              . ../lib.sh
+              fake_connect
+              for r in gh-sync gh-sync-private gh-secret; do fake DELETE "/_fake/repos/$GH_ORG/$r" >/dev/null || true; done
+              cleanup_posts "$(fgh_post gh-sync 1)" "$(fgh_post gh-sync-private 1)" "$(fgh_post gh-secret 1)"
+
+    - name: project-status-and-reactions
+      try:
+        - script:
+            shell: bash
+            content: |
+              . ../lib.sh
+              fake_connect
+              p=$(fgh_post gh-sync 1)
+              fgh "issue 1 on the project, In progress" POST "/_fake/orgs/$GH_ORG/projects/1/items" \
+                "{\"issue\":{\"org\":\"$GH_ORG\",\"repo\":\"gh-sync\",\"number\":1},\"values\":{\"Status\":\"In progress\"}}"
+              eventually 60 "the project Status sets the state" is in-progress jget post "$p" '{.status.state}'
+              eventually 60 "and the delivery stage" is picked-up jget post "$p" '{.status.delivery.stage}'
+              fgh "three 👍" POST "/_fake/repos/$GH_ORG/gh-sync/issues/1/reactions" '{"login":"fan","count":3}'
+              eventually 90 "the 👍 sweep counts them" is 3 jget post "$p" '{.status.votes.github}'
+              eventually 60 "into the total" is 3 jget post "$p" '{.status.votes.total}'
+
+    - name: hidden-and-private
+      try:
+        - script:
+            shell: bash
+            content: |
+              . ../lib.sh
+              fake_connect
+              fgh "hide issue 1" PATCH "/_fake/repos/$GH_ORG/gh-sync/issues/1" '{"addLabels":["feedback:hide"]}'
+              eventually 60 "the hidden issue's post goes" gone post "$(fgh_post gh-sync 1)"
+
+              fgh_repo gh-sync-private
+              fgh "issue in a public repository" PUT "/_fake/repos/$GH_ORG/gh-sync-private/issues/1" '{"title":"Soon private","type":"Feedback"}'
+              p=$(fgh_post gh-sync-private 1)
+              eventually 60 "its post is synced" jget post "$p" '{.metadata.name}'
+              fgh "the repository goes private" PUT "/_fake/repos/$GH_ORG/gh-sync-private" '{"visibility":"PRIVATE"}'
+              eventually 60 "its post goes" gone post "$p"
+
+              fgh "a private repository" PUT "/_fake/repos/$GH_ORG/gh-secret" '{"visibility":"PRIVATE","labels":[{"name":"Build"}]}'
+              fgh "issue in it" PUT "/_fake/repos/$GH_ORG/gh-secret/issues/1" '{"title":"Private plans","type":"Feedback","labels":["Build"]}'
+              fgh_flush
+              sleep 15
+              gone post "$(fgh_post gh-secret 1)" || fail "an issue in a private repository became a post"
+              echo "ok: no post for the private issue"

@@ -3,6 +3,7 @@ package fakegithub
 import (
 	"fmt"
 	"html"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -320,7 +321,8 @@ func (v viewer) canWrite(r *repo) bool { return v.org != nil && r.org == v.org }
 func (v viewer) canSeeProject(p *project) bool { return v.org != nil && p.owner == v.org }
 
 // renderHTML renders a body as GitHub would, simply: paragraphs split on
-// blank lines, escaped, with line breaks kept.
+// blank lines, escaped, with line breaks kept, and issue URLs and
+// <org>/<repo>#<n> references linked to the issue, as GitHub links them.
 func renderHTML(body string) string {
 	body = strings.ReplaceAll(body, "\r\n", "\n")
 	var b strings.Builder
@@ -333,10 +335,25 @@ func renderHTML(body string) string {
 			b.WriteString("\n")
 		}
 		b.WriteString("<p>")
-		b.WriteString(strings.ReplaceAll(html.EscapeString(p), "\n", "<br>\n"))
+		b.WriteString(autolink(strings.ReplaceAll(html.EscapeString(p), "\n", "<br>\n")))
 		b.WriteString("</p>")
 	}
 	return b.String()
+}
+
+// issueRefText matches an issue URL, or an <org>/<repo>#<n> reference.
+var issueRefText = regexp.MustCompile(`https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)/issues/([0-9]+)|\b([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+)#([0-9]+)`)
+
+// autolink links the issue references in escaped text.
+func autolink(text string) string {
+	return issueRefText.ReplaceAllStringFunc(text, func(m string) string {
+		g := issueRefText.FindStringSubmatch(m)
+		org, repo, n := g[1], g[2], g[3]
+		if org == "" {
+			org, repo, n = g[4], g[5], g[6]
+		}
+		return fmt.Sprintf(`<a class="issue-link" href="https://github.com/%s/%s/issues/%s">%s/%s#%s</a>`, org, repo, n, org, repo, n)
+	})
 }
 
 // slugify makes a discussion category slug from its name.

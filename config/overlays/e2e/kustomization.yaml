@@ -38,6 +38,9 @@ components:
   - ../../components/s3-attachments
 
 configMapGenerator:
+  - name: fake-github-seed
+    files:
+      - seed.yaml=fake-github-seed.yaml
   - name: feedback-config
     behavior: merge
     literals:

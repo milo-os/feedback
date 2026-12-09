@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"go.miloapis.com/feedback/test/fakegithub"
 )
@@ -166,5 +167,27 @@ func TestSeedFile(t *testing.T) {
 	}
 	if _, err := fakegithub.ParseSeed([]byte("orgs:\n  - login: x\n    instalationId: 1\n")); err == nil {
 		t.Error("ParseSeed with a misspelt field: want an error")
+	}
+}
+
+// TestFailureAfter: a failure with after set lets the mutation happen and
+// loses its answer.
+func TestFailureAfter(t *testing.T) {
+	e := newEnv(t, fakegithub.Options{})
+	ctx := context.Background()
+	target, err := e.dc.IssueTarget(ctx, "datum-cloud", "enhancements", "Feature")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.fake.AddFailure(fakegithub.Failure{Match: "createIssue", Mode: "http", Status: 502, After: true}); err != nil {
+		t.Fatal(err)
+	}
+	since := time.Now().Add(-time.Minute)
+	if _, err := e.dc.CreateIssue(ctx, target, "T", "B"); err == nil {
+		t.Fatal("CreateIssue succeeded through the failure")
+	}
+	recent, err := e.dc.RecentIssues(ctx, "datum-cloud", "enhancements", since)
+	if err != nil || len(recent) != 1 || recent[0].Body != "B" {
+		t.Fatalf("RecentIssues() = %+v, %v; want the issue created despite the lost answer", recent, err)
 	}
 }

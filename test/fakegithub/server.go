@@ -391,6 +391,12 @@ func (s *Server) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := ex.run(req.OperationName)
 	logReq.Errors = len(ex.errors)
+	if f := s.takeFailureWhen(fields, true, failureModesRequest...); f != nil {
+		// The request ran; its answer is lost.
+		logReq.Failure = f.ID
+		logReq.Status = s.failRequest(w, f, rw, t.installationID)
+		return
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 

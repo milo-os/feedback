@@ -45,6 +45,11 @@ type Failure struct {
 	// RetryAfter is in seconds, default 60.
 	RetryAfter int  `json:"retryAfter,omitempty"`
 	NullParent bool `json:"nullParent,omitempty"`
+	// After, in a mode that fails a whole GraphQL request, runs the
+	// request first and then answers with the failure instead of its
+	// result: the work is done but the answer is lost, as when a
+	// connection drops after GitHub acted on a mutation.
+	After bool `json:"after,omitempty"`
 	// Hits is how many requests the failure has failed.
 	Hits int `json:"hits"`
 }
@@ -106,8 +111,13 @@ func (f *Failure) matches(fields map[string]bool) bool {
 // takeFailure returns the first failure in one of modes matching the
 // request's fields, counting it.
 func (s *Server) takeFailure(fields map[string]bool, modes ...string) *Failure {
+	return s.takeFailureWhen(fields, false, modes...)
+}
+
+// takeFailureWhen is takeFailure for failures with After set as given.
+func (s *Server) takeFailureWhen(fields map[string]bool, after bool, modes ...string) *Failure {
 	for _, f := range s.failures {
-		if slices.Contains(modes, f.Mode) && f.matches(fields) {
+		if f.After == after && slices.Contains(modes, f.Mode) && f.matches(fields) {
 			s.use(f)
 			return f
 		}

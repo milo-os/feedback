@@ -137,6 +137,7 @@
 //	GET    /_fake/failures
 //	POST   /_fake/failures                    Failure; see its fields
 //	       {"match": "createIssue", "count": 2, "type": "SERVICE_UNAVAILABLE"}
+//	       {"match": "createIssue", "mode": "http", "status": 502, "after": true}   creates it, then loses the answer
 //	       {"match": "search", "mode": "secondaryRateLimit", "retryAfter": 60}
 //	       {"match": "projectItems", "mode": "field", "type": "FORBIDDEN", "nullParent": true, "count": -1}
 //	DELETE /_fake/failures[/{id}]
