@@ -1,7 +1,7 @@
 # feedback-sync mirrors GitHub into posts, releases and changelog entries,
-# and reads its FeedbackSources and approved submission reviews. It
-# authenticates to Milo with a client certificate whose common name is the
-# subject below.
+# reads its FeedbackSources and approved submission reviews, and records the
+# issue it creates for each approved submission. It authenticates to Milo
+# with a client certificate whose common name is the subject below.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -25,6 +25,11 @@ rules:
   - apiGroups: [feedback.miloapis.com]
     resources: [submissionreviews]
     verbs: [get, list, watch]
+  # patch only to record the issue it created for an approved submission
+  # (status.issue and issueRequestedAt), with --write-back.
+  - apiGroups: [feedback.miloapis.com]
+    resources: [submissionreviews/status]
+    verbs: [get, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

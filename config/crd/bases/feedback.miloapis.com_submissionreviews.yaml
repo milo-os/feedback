@@ -176,6 +176,41 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              issue:
+                description: |-
+                  Issue is the GitHub issue feedback-sync created for an approved
+                  submission. Only feedback-sync writes it.
+                properties:
+                  id:
+                    description: ID is the issue's GraphQL node ID.
+                    type: string
+                  number:
+                    format: int32
+                    type: integer
+                  org:
+                    type: string
+                  projectItem:
+                    description: ProjectItem is the issue's item on its source's project,
+                      once added.
+                    type: string
+                  repository:
+                    type: string
+                  url:
+                    type: string
+                required:
+                - number
+                - org
+                - repository
+                - url
+                type: object
+              issueRequestedAt:
+                description: |-
+                  IssueRequestedAt is when feedback-sync first set out to create the
+                  approved submission's issue. A retry looks for an issue it created
+                  since then before creating one, so it never creates two. Only
+                  feedback-sync writes it.
+                format: date-time
+                type: string
               triage:
                 description: Triage is advisory.
                 properties:

@@ -202,6 +202,16 @@ type SubmissionReviewStatus struct {
 	// Applied is set once the operator has carried out the decision.
 	// +optional
 	Applied bool `json:"applied,omitempty"`
+	// IssueRequestedAt is when feedback-sync first set out to create the
+	// approved submission's issue. A retry looks for an issue it created
+	// since then before creating one, so it never creates two. Only
+	// feedback-sync writes it.
+	// +optional
+	IssueRequestedAt *metav1.Time `json:"issueRequestedAt,omitempty"`
+	// Issue is the GitHub issue feedback-sync created for an approved
+	// submission. Only feedback-sync writes it.
+	// +optional
+	Issue *SubmissionIssue `json:"issue,omitempty"`
 	// Triage is advisory.
 	// +optional
 	Triage *SubmissionTriage `json:"triage,omitempty"`
@@ -209,6 +219,20 @@ type SubmissionReviewStatus struct {
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// SubmissionIssue is the GitHub issue created for an approved submission.
+type SubmissionIssue struct {
+	Org        string `json:"org"`
+	Repository string `json:"repository"`
+	Number     int32  `json:"number"`
+	URL        string `json:"url"`
+	// ID is the issue's GraphQL node ID.
+	// +optional
+	ID string `json:"id,omitempty"`
+	// ProjectItem is the issue's item on its source's project, once added.
+	// +optional
+	ProjectItem string `json:"projectItem,omitempty"`
 }
 
 // SubmissionTriage is the operator's advisory triage. A check inside the
