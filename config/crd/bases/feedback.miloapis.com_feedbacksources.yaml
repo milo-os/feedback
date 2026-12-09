@@ -87,6 +87,16 @@ spec:
                       Issues selects which issues become posts. An issue is included when it
                       matches any issue type or label, and is not excluded.
                     properties:
+                      excludeClosedIssueTypes:
+                        description: |-
+                          ExcludeClosedIssueTypes lists issue types that stop being posts once
+                          the issue is closed, whatever else selects them. A post whose issue
+                          closes is removed by the next sync.
+                        items:
+                          pattern: ^[^"]+$
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: set
                       excludeLabels:
                         items:
                           pattern: ^[^"]+$
