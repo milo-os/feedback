@@ -581,6 +581,11 @@ func TestSyncStopsMatching(t *testing.T) {
 			is.Labels = append(is.Labels, "feedback:hide")
 			gh.put(is)
 		}},
+		{"closed with a type excluded once closed", func(gh *fakeGitHub, is *github.Issue, src *v1.FeedbackSource) {
+			src.Spec.GitHub.Issues.ExcludeClosedIssueTypes = []string{is.IssueType}
+			is.State, is.StateReason = "closed", "completed"
+			gh.put(is)
+		}},
 		{"repository made private", func(gh *fakeGitHub, is *github.Issue, _ *v1.FeedbackSource) {
 			is.Visibility = "private"
 			gh.put(is)

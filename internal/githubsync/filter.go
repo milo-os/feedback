@@ -15,7 +15,8 @@ import (
 
 // Match reports whether a source includes an issue, and if not, why. An issue
 // is included when it is in a public repository the source selects, has any
-// of the source's issue types or labels, and has none of its excluded labels.
+// of the source's issue types or labels, has none of its excluded labels, and
+// isn't a closed issue of a type the source excludes once closed.
 // A source with no issue types and no labels includes nothing.
 func Match(src *v1.GitHubSource, is *github.Issue) (bool, string) {
 	switch {
@@ -27,6 +28,8 @@ func Match(src *v1.GitHubSource, is *github.Issue) (bool, string) {
 		return false, "the repository is not selected"
 	case anyFold(is.Labels, src.Issues.ExcludeLabels):
 		return false, "the issue has an excluded label"
+	case is.State == "closed" && is.IssueType != "" && containsFold(src.Issues.ExcludeClosedIssueTypes, is.IssueType):
+		return false, "the issue is closed and its type is excluded once closed"
 	case containsFold(src.Issues.IssueTypes, is.IssueType) && is.IssueType != "":
 		return true, ""
 	case anyFold(is.Labels, src.Issues.Labels):
