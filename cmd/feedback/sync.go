@@ -41,6 +41,11 @@ type syncOptions struct {
 	nats                    natsFlags
 	consumer                string
 	workers                 int
+	writeBack               bool
+	writeBackRepository     string
+	writeBackIssueType      string
+	submissionURL           string
+	votesInterval           time.Duration
 }
 
 func newSyncCommand() *cobra.Command {
@@ -67,7 +72,13 @@ its installation.
 With --nats-url, it also consumes the events feedback-webhook queues: each
 names an issue, which it re-reads and syncs the way sweeps do, or a
 repository change, which starts a sweep of the source. Without it, only
-sweeps run.`,
+sweeps run.
+
+With --write-back, it also makes the service's two writes to GitHub: an issue
+in --write-back-repository for each approved submission, added to the
+project of that repository's FeedbackSource, and each post's vote total in
+its project's votes field, at most once per --votes-interval. The app needs
+Issues and organization Projects write access for them.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zapOpts)))
 			return runSync(o)
@@ -82,6 +93,11 @@ sweeps run.`,
 	f.Int64Var(&o.appID, "github-app-id", 0, "GitHub App ID. Defaults to GITHUB_APP_ID.")
 	f.StringVar(&o.privateKeyFile, "github-app-private-key-file", "", "File holding the GitHub App's PEM private key. Empty reads the key from GITHUB_APP_PRIVATE_KEY.")
 	f.StringVar(&o.githubURL, "github-api-url", github.DefaultBaseURL, "GitHub API base URL.")
+	f.BoolVar(&o.writeBack, "write-back", false, "Create issues for approved submissions and write vote totals to project votes fields.")
+	f.StringVar(&o.writeBackRepository, "write-back-repository", "datum-cloud/enhancements", "Repository, as <org>/<repo>, approved submissions' issues are created in. Its org needs a FeedbackSource.")
+	f.StringVar(&o.writeBackIssueType, "write-back-issue-type", "Feedback", "Issue type approved submissions' issues get.")
+	f.StringVar(&o.submissionURL, "submission-url", "", "Staff portal URL of a submission, with {name} for its name, linked from its issue's footer. Empty leaves the link out.")
+	f.DurationVar(&o.votesInterval, "votes-interval", githubsync.DefaultVotesInterval, "Least time between two writes of one post's votes field.")
 	f.DurationVar(&o.interval, "sweep-interval", githubsync.DefaultInterval, "Time between incremental sweeps of a FeedbackSource, which sync the issues updated since the last search sweep.")
 	f.DurationVar(&o.fullInterval, "full-sweep-interval", githubsync.DefaultFullInterval, "Time between full sweeps of a FeedbackSource, which sync every issue it includes and remove posts that no longer match.")
 	f.DurationVar(&o.reactionsInterval, "reactions-sweep-interval", githubsync.DefaultReactionsInterval, "Time between 👍 sweeps of a FeedbackSource's open posts.")
@@ -193,6 +209,24 @@ func runSync(o syncOptions) error {
 	}
 	if err := r.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setting up the sweep: %w", err)
+	}
+	if o.writeBack {
+		writer := githubsync.App{App: app}
+		if err := (&githubsync.IssueWriter{
+			Client:        mgr.GetClient(),
+			GitHub:        writer,
+			Repository:    o.writeBackRepository,
+			IssueType:     o.writeBackIssueType,
+			SubmissionURL: o.submissionURL,
+		}).SetupWithManager(mgr); err != nil {
+			return fmt.Errorf("setting up issue write-back: %w", err)
+		}
+		if err := (&githubsync.VotesWriter{Client: mgr.GetClient(), GitHub: writer, Interval: o.votesInterval}).SetupWithManager(mgr); err != nil {
+			return fmt.Errorf("setting up votes write-back: %w", err)
+		}
+		log.Info("Writing back to GitHub", "repository", o.writeBackRepository, "issueType", o.writeBackIssueType)
+	} else {
+		log.Info("No --write-back; not writing to GitHub")
 	}
 	if o.nats.url != "" {
 		nc, err := ghwebhook.Connect(o.nats.options("feedback-sync"))

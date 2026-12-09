@@ -22,7 +22,8 @@ reconciles votes, follows, submission reviews and security reports, and
 stores attachments. Activity and search are configured. `feedback-sync`
 syncs posts from GitHub issues, releases from milestones and changelog
 entries from discussions, on a periodic sweep and from webhooks that
-`feedback-webhook` queues. Write-back, delivery tracking, triage,
+`feedback-webhook` queues, and with `--write-back` creates the issues for
+approved submissions and writes vote totals to the project. Triage,
 notifications and digests are tracked as sub-issues of the epics.
 
 | Resource | Who writes it | Who reads it |
@@ -31,7 +32,7 @@ notifications and digests are tracked as sub-issues of the epics.
 | `Post`, `Release`, `ChangelogEntry` | `feedback-sync`; the operator writes post votes and delivery | everyone |
 | `Vote`, `Subscription`, `FeedbackProfile` | users, for themselves; the operator | the owner, staff |
 | `Submission` | users, for themselves; the operator writes status | the owner, staff |
-| `SubmissionReview` | staff decide; the operator writes triage | staff |
+| `SubmissionReview` | staff decide; the operator writes triage; feedback-sync records the issue it created | staff |
 | `SecurityReport` | users, for themselves; the Security Team writes status | the owner, the Security Team |
 | `SecurityReportTriage` | the Security Team | the Security Team |
 | `SecurityAcknowledgement`, `FeedbackDigest` | the operator | staff, the website |
@@ -256,6 +257,43 @@ one per org: a sweep treats every post of its org as its own.
   from a full retry list. `lastWebhookAt` is applied
   as `feedback-sync-webhook`, at most once a minute, when a webhook for the
   source is handled.
+
+### Write-back
+
+With `--write-back`, feedback-sync makes the service's only two writes to
+GitHub. Both run on the leader, and the app needs Issues and organization
+Projects write access for them.
+
+- **Approved submissions.** For each `SubmissionReview` approved, it creates
+  an issue in `--write-back-repository` (default
+  `datum-cloud/enhancements`) of type `--write-back-issue-type` (default
+  `Feedback`), from `publicTitle` and `publicBody` only. The body ends with
+  a footer, linking to the submission in the staff portal when
+  `--submission-url` is set (`{name}` is the submission's name), and a
+  hidden `<!-- feedback.miloapis.com/submission: <name> -->` marker. Nothing
+  else about the submission or its submitter goes to GitHub. The issue is
+  added to the project of the repository's `FeedbackSource` with no Status,
+  recorded on the review's `status.issue`, and the post synced from it is
+  annotated `feedback.miloapis.com/submission: <name>`, which the operator
+  waits for. The issue type must be among the source's `issueTypes`, so
+  the post syncs.
+- **Never two issues.** Before its first attempt it records
+  `status.issueRequestedAt` on the review. Every attempt first lists the
+  issues created in the repository since then, newest first, and records
+  one an app opened with the submission's marker rather than creating
+  another; that listing, unlike search, is current as soon as an issue is
+  created. The process also remembers an issue it created until its
+  cache shows it recorded. The review's status is applied as `feedback-sync-writeback`,
+  with the resourceVersion it was read at, and so is the post's annotation,
+  with its UID.
+- **Votes.** When a post's `votes.total` changes, and its source's project
+  names a `votesField`, it reads the issue's item on the project and sets
+  the field to the total if it differs (an empty field counts as 0), at
+  most once per `--votes-interval` (one minute) per post. A post not on
+  the project is left alone. Totals written are remembered, so a restart
+  reads each post's field once.
+- `feedback_sync_writeback_total{kind,result}` counts writes by kind
+  (`issue`, `votes`) and result (`created`, `found`, `updated`, `failed`).
 
 ### Webhooks
 
