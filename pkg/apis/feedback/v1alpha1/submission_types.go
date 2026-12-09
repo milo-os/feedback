@@ -227,6 +227,12 @@ type SubmissionIssue struct {
 	Repository string `json:"repository"`
 	Number     int32  `json:"number"`
 	URL        string `json:"url"`
+	// ID is the issue's GraphQL node ID.
+	// +optional
+	ID string `json:"id,omitempty"`
+	// ProjectItem is the issue's item on its source's project, once added.
+	// +optional
+	ProjectItem string `json:"projectItem,omitempty"`
 }
 
 // SubmissionTriage is the operator's advisory triage. A check inside the
