@@ -12,6 +12,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"go.miloapis.com/feedback/internal/github"
@@ -120,22 +121,26 @@ func (s *Syncer) desiredRelease(ctx context.Context, src *v1.FeedbackSource, m *
 }
 
 var (
-	// quotedCodename is a codename in quotes, as in `October 2026 - "Hedy"`.
-	quotedCodename = regexp.MustCompile(`["“”]([^"“”]+)["“”]`)
+	// quotedCodename is a codename in quotes at the end of a title, after a
+	// dash, as in `October 2026 - "Hedy"`. A quoted word anywhere else, as
+	// in `Fix "foo" bugs`, isn't one.
+	quotedCodename = regexp.MustCompile(`(?:^|\s)[-–—]\s*["“”]([^"“”]+)["“”]$`)
 	// versionNumber is a version number: "2", "2.0", "v2.0.1".
 	versionNumber = regexp.MustCompile(`^v?[0-9]+(\.[0-9]+)*$`)
 	// trailingVersion is a version at the end of a title, as in
-	// "Datum Cloud 1.0".
-	trailingVersion = regexp.MustCompile(`(?:^|\s)v?([0-9]+(?:\.[0-9]+)+)$`)
+	// "Datum Cloud 1.0", or before a quoted word there, as in
+	// `Datum Cloud 1.0 "beta"`.
+	trailingVersion = regexp.MustCompile(`(?:^|\s)v?([0-9]+(?:\.[0-9]+)+)(?:\s+["“”][^"“”]*["“”])?$`)
 )
 
 // ParseReleaseTitle reads a release's codename and version from its
 // milestone's title:
 //
-//   - `October 2026 - "Hedy"`: the quoted name is the codename, and there is
-//     no version;
+//   - `October 2026 - "Hedy"`: the quoted name after a dash, at the end, is
+//     the codename, and there is no version;
 //   - "Hedy: 2.0": the codename, then a version number;
-//   - "Datum Cloud 1.0": a version at the end, and no codename.
+//   - "Datum Cloud 1.0": a version at the end, or before a quoted word
+//     there, and no codename.
 //
 // Anything else has neither: clients show the title.
 func ParseReleaseTitle(title string) (codename, version string) {
@@ -194,11 +199,16 @@ func (r *SourceReconciler) SweepReleases(ctx context.Context, src *v1.FeedbackSo
 	}
 
 	var milestones []github.Milestone
+	// listed is whether GitHub returned the milestones repository the
+	// source names.
+	listed := false
 	if gh.Milestones != nil {
 		milestones, err = s.GitHub.Milestones(ctx, gh.InstallationID, gh.Org, gh.Milestones.Repository)
 		if errors.Is(err, github.ErrNotFound) {
 			// Each release's milestone is read on its own below.
 			milestones, err = nil, nil
+		} else if err == nil {
+			listed = true
 		}
 		if err != nil {
 			return 0, err
@@ -230,6 +240,7 @@ func (r *SourceReconciler) SweepReleases(ctx context.Context, src *v1.FeedbackSo
 			return kept, err
 		}
 	}
+	orphaned := 0
 	for _, rel := range owned {
 		if seen[rel.Name] || rel.DeletionTimestamp != nil {
 			continue
@@ -241,6 +252,14 @@ func (r *SourceReconciler) SweepReleases(ctx context.Context, src *v1.FeedbackSo
 		var res Result
 		var err error
 		if gh.Milestones == nil || !strings.EqualFold(repo, gh.Milestones.Repository) {
+			if !listed {
+				// A typo in the repository, or a spec applied without its
+				// milestones, would otherwise delete every release, and
+				// the cover images set on them with it. They go once the
+				// source names a repository GitHub has.
+				orphaned++
+				continue
+			}
 			res, err = s.removeRelease(ctx, rel.Name, "the source no longer syncs milestones from its repository")
 		} else {
 			res, err = s.SyncRelease(ctx, src, number)
@@ -248,6 +267,10 @@ func (r *SourceReconciler) SweepReleases(ctx context.Context, src *v1.FeedbackSo
 		if err := tally(res, err); err != nil {
 			return kept, err
 		}
+	}
+	if orphaned > 0 {
+		logf.FromContext(ctx).Info("Keeping releases from a repository the source doesn't name, until it names a milestones repository GitHub has", "releases", orphaned)
+		kept += orphaned
 	}
 	if len(itemErrs) > 0 {
 		return kept, &ItemsFailedError{Err: fmt.Errorf("releases: %w", errors.Join(itemErrs...))}

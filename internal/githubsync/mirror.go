@@ -175,8 +175,19 @@ func createMirror[T client.Object](ctx context.Context, s *Syncer, k mirrorKind[
 	}
 	_, synced, _ := unstructured.NestedMap(got.Object, "status", "github")
 	cur := k.newObject()
+	cur.SetName(w.name)
 	cur.SetUID(got.GetUID())
 	if err := s.applyMirrorStatus(ctx, k.kind, w.name, w.status, cur, got.GetResourceVersion()); err != nil {
+		if synced {
+			return "", err
+		}
+		// Without its status the new object would list as a real one with
+		// no title, so it goes again; the next sync creates it. The UID
+		// precondition leaves alone an object created since.
+		uid := got.GetUID()
+		if derr := s.Client.Delete(ctx, cur, client.Preconditions{UID: &uid}); derr != nil && !apierrors.IsNotFound(derr) && !apierrors.IsConflict(derr) {
+			return "", errors.Join(err, fmt.Errorf("removing %s %s, created without its status: %w", kindName(k.kind), w.name, derr))
+		}
 		return "", err
 	}
 	if synced {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"slices"
 	"strconv"
@@ -83,6 +84,11 @@ func (s *Syncer) desiredChangelogEntry(ctx context.Context, src *v1.FeedbackSour
 	if err != nil {
 		return w, err
 	}
+	// Links to issues that aren't public are unwrapped, so the body says
+	// no more about them than issueRefs does: only the text GitHub wrote.
+	body := UnlinkIssues(d.BodyHTML, func(ref github.IssueRef) bool {
+		return !slices.ContainsFunc(refs, func(r github.IssueRef) bool { return issueRefName(r) == issueRefName(ref) })
+	})
 	var posts []string
 	for _, ref := range refs {
 		post := v1.PostName(ref.Org, ref.Repo, ref.Number)
@@ -105,7 +111,7 @@ func (s *Syncer) desiredChangelogEntry(ctx context.Context, src *v1.FeedbackSour
 		Title:       d.Title,
 		PublishedAt: *syncedTime(d.PublishedAt),
 		Categories:  categories,
-		BodyHTML:    SanitizeHTML(d.BodyHTML),
+		BodyHTML:    SanitizeHTML(body),
 		Posts:       posts,
 		IssueRefs:   refNames,
 		Reactions:   v1.ChangelogReactions{ThumbsUp: int32(d.ThumbsUp)},
@@ -156,15 +162,10 @@ func IssueRefs(bodyHTML string) []github.IssueRef {
 			if string(k) != "href" {
 				continue
 			}
-			m := issueURL.FindStringSubmatch(string(v))
-			if m == nil {
+			ref, ok := issueRef(string(v))
+			if !ok {
 				continue
 			}
-			n, err := strconv.ParseInt(m[3], 10, 32)
-			if err != nil || n <= 0 {
-				continue
-			}
-			ref := github.IssueRef{Org: m[1], Repo: m[2], Number: int32(n)}
 			if k := issueRefName(ref); !seen[k] {
 				seen[k] = true
 				out = append(out, ref)
@@ -173,6 +174,63 @@ func IssueRefs(bodyHTML string) []github.IssueRef {
 	}
 	slices.SortFunc(out, func(a, b github.IssueRef) int { return strings.Compare(issueRefName(a), issueRefName(b)) })
 	return out
+}
+
+// UnlinkIssues removes the links to issues for which drop is true from a
+// body as GitHub renders it, keeping their text.
+func UnlinkIssues(bodyHTML string, drop func(github.IssueRef) bool) string {
+	var b strings.Builder
+	dropping := false
+	z := html.NewTokenizer(strings.NewReader(bodyHTML))
+	for {
+		tt := z.Next()
+		if tt == html.ErrorToken {
+			if z.Err() == io.EOF {
+				return b.String()
+			}
+			// The tokenizer gave up; keep nothing rather than guess.
+			return ""
+		}
+		raw := z.Raw()
+		switch tt {
+		case html.StartTagToken:
+			if tag, hasAttr := z.TagName(); string(tag) == "a" {
+				dropping = false
+				for hasAttr {
+					var k, v []byte
+					k, v, hasAttr = z.TagAttr()
+					if string(k) != "href" {
+						continue
+					}
+					if ref, ok := issueRef(string(v)); ok && drop(ref) {
+						dropping = true
+					}
+				}
+				if dropping {
+					continue
+				}
+			}
+		case html.EndTagToken:
+			if tag, _ := z.TagName(); string(tag) == "a" && dropping {
+				dropping = false
+				continue
+			}
+		}
+		b.Write(raw)
+	}
+}
+
+// issueRef is the issue an issueURL links to.
+func issueRef(href string) (github.IssueRef, bool) {
+	m := issueURL.FindStringSubmatch(href)
+	if m == nil {
+		return github.IssueRef{}, false
+	}
+	n, err := strconv.ParseInt(m[3], 10, 32)
+	if err != nil || n <= 0 {
+		return github.IssueRef{}, false
+	}
+	return github.IssueRef{Org: m[1], Repo: m[2], Number: int32(n)}, true
 }
 
 // publicIssueRefs are the IssueRefs of a body in public repositories only.

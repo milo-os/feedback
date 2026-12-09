@@ -146,6 +146,9 @@ type ItemsFailedError struct {
 	// Incomplete means GitHub left issues out of the search, so issues may
 	// have been missed that aren't on Retry.
 	Incomplete bool
+	// RateLimit stopped the releases and changelog after the posts were
+	// swept: the sweep is recorded, then waits for GitHub's retry time.
+	RateLimit *github.RateLimitError
 }
 
 func (e *ItemsFailedError) Error() string { return e.Err.Error() }
@@ -315,12 +318,12 @@ func (r *SourceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			return ctrl.Result{}, ctx.Err()
 		}
 		countSweep(src.Name, p.search, sweepErr)
-		if rl, ok := errors.AsType[*github.RateLimitError](sweepErr); ok {
+		failed, itemsFailed := errors.AsType[*ItemsFailedError](sweepErr)
+		if rl, ok := errors.AsType[*github.RateLimitError](sweepErr); ok && !itemsFailed {
 			log.Info("GitHub rate limited the sweep", "kind", p.search, "retryAt", rl.RetryAt, "message", rl.Message, "postsSynced", synced)
 			return r.waitForRateLimit(ctx, &src, st, rl.RetryAt,
 				fmt.Sprintf("GitHub rate limited the sweep: %s; the next sweep starts at %s", truncate(rl.Message, maxMessage/2), rl.RetryAt.UTC().Format(time.RFC3339)))
 		}
-		failed, itemsFailed := errors.AsType[*ItemsFailedError](sweepErr)
 		if sweepErr != nil && !itemsFailed {
 			// Search or listing posts failed, so the sweep didn't get far.
 			log.Error(sweepErr, "Sweep failed", "kind", p.search, "postsSynced", synced)
@@ -359,6 +362,12 @@ func (r *SourceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			message = fmt.Sprintf("Incremental sweep: %d posts synced from issues updated since %s", synced, since.UTC().Format(time.RFC3339))
 		}
 		log.Info("Swept source", "kind", p.search, "postsSynced", synced, "took", r.Syncer.now().Sub(start).Round(time.Millisecond))
+		if itemsFailed && failed.RateLimit != nil {
+			rl := failed.RateLimit
+			log.Info("GitHub rate limited the releases and changelog; the sweep's posts are recorded", "kind", p.search, "retryAt", rl.RetryAt, "message", rl.Message, "postsSynced", synced)
+			return r.waitForRateLimit(ctx, &src, st,
+				rl.RetryAt, fmt.Sprintf("%s; GitHub rate limited the releases and changelog: %s; the next sweep starts at %s", message, truncate(rl.Message, maxMessage/2), rl.RetryAt.UTC().Format(time.RFC3339)))
+		}
 		if itemsFailed {
 			log.Error(sweepErr, "Some issues failed to sync", "kind", p.search, "postsSynced", synced)
 			problems = append(problems, sweepErr.Error())
@@ -683,14 +692,12 @@ func (r *SourceReconciler) SweepUpdated(ctx context.Context, src *v1.FeedbackSou
 		}
 		itemErrs = append(itemErrs, err)
 	}
-	if err := r.sweepMirrors(ctx, src, false); err != nil {
-		if _, ok := errors.AsType[*github.RateLimitError](err); ok {
-			return synced, err
-		}
+	limit, err := r.sweepMirrors(ctx, src, false)
+	if err != nil {
 		itemErrs = append(itemErrs, err)
 	}
 	if len(itemErrs) > 0 {
-		return synced, &ItemsFailedError{Err: errors.Join(itemErrs...), Retry: append(still, failed...), Incomplete: incomplete}
+		return synced, &ItemsFailedError{Err: errors.Join(itemErrs...), Retry: append(still, failed...), Incomplete: incomplete, RateLimit: limit}
 	}
 	return synced, nil
 }
@@ -869,14 +876,12 @@ func (r *SourceReconciler) Sweep(ctx context.Context, src *v1.FeedbackSource) (i
 			synced++
 		}
 	}
-	if err := r.sweepMirrors(ctx, src, true); err != nil {
-		if _, ok := errors.AsType[*github.RateLimitError](err); ok {
-			return synced, err
-		}
+	limit, err := r.sweepMirrors(ctx, src, true)
+	if err != nil {
 		itemErrs = append(itemErrs, err)
 	}
 	if len(itemErrs) > 0 {
-		return synced, &ItemsFailedError{Err: errors.Join(itemErrs...), Retry: failed}
+		return synced, &ItemsFailedError{Err: errors.Join(itemErrs...), Retry: failed, RateLimit: limit}
 	}
 	return synced, nil
 }
@@ -885,31 +890,27 @@ func (r *SourceReconciler) Sweep(ctx context.Context, src *v1.FeedbackSource) (i
 // posts, so they link the posts as they now are (SweepReleases,
 // SweepChangelog). Both are cheap enough to run with every search sweep:
 // one listing of the milestones, and one of the changelog category without
-// bodies. A full sweep re-reads every changelog discussion. Their failures,
-// other than a rate limit, are failures of items in the search sweep: it
-// still finishes and is reported as failed. They need no entry in the
-// retry list, and never hold back the incremental window: neither sweep
-// searches by update time, and each lists every milestone and discussion
-// again, so whatever failed is read again next time.
-func (r *SourceReconciler) sweepMirrors(ctx context.Context, src *v1.FeedbackSource, full bool) error {
+// bodies. A full sweep re-reads every changelog discussion. Their failures
+// are failures of items in the search sweep: it still finishes and is
+// reported as failed. They need no entry in the retry list, and never hold
+// back the incremental window: neither sweep searches by update time, and
+// each lists every milestone and discussion again, so whatever failed is
+// read again next time. A rate limit stops them where they are, and is
+// returned on its own as well, so the search sweep, whose posts are done,
+// is still recorded before waiting for it.
+func (r *SourceReconciler) sweepMirrors(ctx context.Context, src *v1.FeedbackSource, full bool) (*github.RateLimitError, error) {
 	log := logf.FromContext(ctx)
-	var errs []error
 	releases, err := r.SweepReleases(ctx, src)
-	if _, ok := errors.AsType[*github.RateLimitError](err); ok {
-		return err
+	if rl, ok := errors.AsType[*github.RateLimitError](err); ok {
+		return rl, err
 	}
-	if err != nil {
-		errs = append(errs, err)
-	}
+	errs := []error{err}
 	entries, err := r.SweepChangelog(ctx, src, full)
-	if _, ok := errors.AsType[*github.RateLimitError](err); ok {
-		return err
-	}
-	if err != nil {
-		errs = append(errs, err)
+	if rl, ok := errors.AsType[*github.RateLimitError](err); ok {
+		return rl, errors.Join(append(errs, err)...)
 	}
 	log.V(1).Info("Swept releases and changelog entries", "releases", releases, "changelogEntries", entries, "full", full)
-	return errors.Join(errs...)
+	return nil, errors.Join(append(errs, err)...)
 }
 
 // ownedBy reports whether a post is for an issue in org.
