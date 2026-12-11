@@ -20,6 +20,7 @@ kind: Kustomization
 
 resources:
   - users.yaml
+  - feedbacksource.yaml
 
 components:
   - ../../../milo/rbac

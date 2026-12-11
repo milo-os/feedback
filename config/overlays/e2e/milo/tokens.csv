@@ -5,6 +5,7 @@
 e2e-feedback-operator-token,system:feedback-operator@feedback.miloapis.com,feedback-operator
 e2e-feedback-uploads-token,system:feedback-uploads@feedback.miloapis.com,feedback-uploads
 e2e-feedback-sync-token,system:feedback-sync@feedback.miloapis.com,feedback-sync
+e2e-feedback-webhook-token,system:feedback-webhook@feedback.miloapis.com,feedback-webhook
 # Users besides Milo's own test-user (test-user-token).
 e2e-other-user-token,other-user,other-user,"system:authenticated"
 e2e-limit-user-token,limit-user,limit-user,"system:authenticated"

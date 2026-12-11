@@ -533,11 +533,25 @@ What runs where:
   from cert-manager, MinIO as the attachments bucket through the
   `s3-attachments` component, and in `milo-system` a stand-in for Milo's
   audit log processor that logs the audit events Milo sends it.
+- **GitHub, faked** (`config/overlays/e2e/github.yaml`): `fake-github`
+  (`test/fakegithub`) answers the GitHub App's REST and GraphQL calls from
+  an in-memory GitHub, and sends the webhooks GitHub would, signed, to
+  `feedback-webhook`, which queues them on a plain JetStream server (`nats`,
+  with the stream and consumer `config/nats-streams` describes).
+  `feedback-sync` consumes them and sweeps against the fake, with
+  `--write-back` to `feedback-e2e/enhancements` and a 20s 👍 sweep. The fake
+  starts with the `feedback-e2e` org (`fake-github-seed.yaml`), which the
+  `feedback-e2e` FeedbackSource in `config/overlays/e2e/milo` syncs; tests
+  add issues, reactions, project items, milestones and discussions through
+  its `/_fake/` API (`fake_connect` and `fgh` in `test/e2e/lib.sh`), and
+  read back what feedback-sync wrote. `deploy.sh` makes the
+  `feedback-github-app` Secret with a throwaway key.
 - **Identities:** `hack/e2e/milo-identities.sh` adds static tokens to Milo's
   token file (`config/overlays/e2e/milo/tokens.csv`) for
   `system:feedback-operator@feedback.miloapis.com`,
-  `system:feedback-uploads@feedback.miloapis.com` and
-  `system:feedback-sync@feedback.miloapis.com` (production uses client
+  `system:feedback-uploads@feedback.miloapis.com`,
+  `system:feedback-sync@feedback.miloapis.com` and
+  `system:feedback-webhook@feedback.miloapis.com` (production uses client
   certificates for the same usernames), and for `other-user`, `limit-user`,
   `staff-user` and `security-user` besides Milo's `test-user`.
 
@@ -555,15 +569,19 @@ context.
 | `votes` | owner webhook, `<post>.<user>` names, owner filtering, follows, vote totals, post named in delete audit events |
 | `hidden-posts` | hidden posts invisible to users, visible to staff, no votes on them |
 | `merge-chain` | votes moved along merge chains; a hidden target keeps them, with a condition and no hot loop |
-| `submissions` | review created, reviewer recorded, Rejected and Approved carried out |
+| `submissions` | review created, reviewer recorded, Rejected carried out, Approved through write-back to a post |
+| `github-sync` | issue to post through webhook, JetStream and sync; edits; project Status to state and stage; 👍 through the sweep; hiding label, private repository and repository made private |
+| `github-delivery` | sub-issue work to picked-up; milestone to release, shipped to released; changelog discussion to entry |
+| `write-back` | approval to exactly one issue with only the public text, its post linked, the vote on the project; a lost createIssue answer retried without a second issue |
 | `rate-limit` | 429 after the submission limit (`--submission-window=30s` here) |
 | `attachments` | upload, attach, copy, download and delete through `feedback-uploads` and MinIO, called from inside the cluster |
 | `security` | MoveToSecurity leaves an unrelated report with the target name alone, then moves once it's gone |
 | `operator-readiness` | the operator isn't ready before its webhook server serves TLS |
 
-Not covered: `feedback-sync`, `feedback-webhook` and GitHub (the tests write posts with sync's
-identity), Milo IAM, activity and search (their services don't run in
-test-infra), notifications and digests.
+Not covered: real GitHub (the fake models what our queries ask for; see
+`test/fakegithub/doc.go` for what it doesn't), Milo IAM, activity and
+search (their services don't run in test-infra), notifications and
+digests.
 
 ### Running the operator by hand
 

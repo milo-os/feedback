@@ -1,0 +1,83 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: github-delivery
+spec:
+  description: |
+    The work behind a post, its release and its changelog entry, from the
+    fake GitHub through feedback-sync to the operator's delivery stage.
+
+      - A sub-issue is synced as the post's work; when it is in progress on
+        the project, the post is picked up.
+      - A milestone in the source's milestones repository becomes a
+        Release linking the post on it; closing it ships the post.
+      - A changelog discussion linking an issue becomes a ChangelogEntry
+        linking its post, which is then released.
+  steps:
+    - name: work
+      try:
+        - script:
+            shell: bash
+            content: |
+              . ../lib.sh
+              fake_connect
+              fgh_repo gh-delivery
+              fgh "parent issue" PUT "/_fake/repos/$GH_ORG/gh-delivery/issues/1" '{"title":"Wildcard certificates","type":"Feedback","labels":["Build"]}'
+              fgh "sub-issue" PUT "/_fake/repos/$GH_ORG/gh-delivery/issues/2" '{"title":"Issue wildcard certificates","type":"Enhancement"}'
+              p=$(fgh_post gh-delivery 1)
+              eventually 60 "post $p is synced" jget post "$p" '{.metadata.name}'
+              fgh "issue 2 becomes its sub-issue" POST "/_fake/repos/$GH_ORG/gh-delivery/issues/1/sub-issues" '{"repo":"gh-delivery","number":2}'
+              eventually 60 "the post has the work" is "$GH_ORG/gh-delivery#2" jget post "$p" '{.status.delivery.work.items[0].ref}'
+              eventually 60 "it is requested until the work starts" is requested jget post "$p" '{.status.delivery.stage}'
+              fgh "the sub-issue is in progress" POST "/_fake/orgs/$GH_ORG/projects/1/items" \
+                "{\"issue\":{\"org\":\"$GH_ORG\",\"repo\":\"gh-delivery\",\"number\":2},\"values\":{\"Status\":\"In progress\"}}"
+              eventually 60 "the post is picked up" is picked-up jget post "$p" '{.status.delivery.stage}'
+      cleanup:
+        - script:
+            shell: bash
+            content: |
+              . ../lib.sh
+              fake_connect
+              n=$(cat "${TMPDIR:-/tmp}/feedback-e2e-delivery-issue" 2>/dev/null || true)
+              fake DELETE "/_fake/repos/$GH_ORG/gh-delivery" >/dev/null || true
+              fake DELETE "/_fake/repos/$GH_ORG/enhancements/milestones/41" >/dev/null || true
+              fake DELETE "/_fake/repos/$GH_ORG/changelog/discussions/5" >/dev/null || true
+              [ -z "$n" ] || fake DELETE "/_fake/repos/$GH_ORG/enhancements/issues/$n" >/dev/null || true
+              cleanup_posts "$(fgh_post gh-delivery 1)" ${n:+"$(fgh_post enhancements "$n")"}
+              milo delete releases.feedback.miloapis.com "$GH_ORG.enhancements.41" --ignore-not-found --wait=false || true
+              milo delete changelogentries.feedback.miloapis.com "$GH_ORG.changelog.5" --ignore-not-found --wait=false || true
+
+    - name: release
+      try:
+        - script:
+            shell: bash
+            content: |
+              . ../lib.sh
+              fake_connect
+              fgh "an issue in the milestones repository" POST "/_fake/repos/$GH_ORG/enhancements/issues" '{"title":"Regional VPC attachments","type":"Feedback","labels":["Build"]}'
+              n=$(jqo .number)
+              echo "$n" > "${TMPDIR:-/tmp}/feedback-e2e-delivery-issue"
+              p=$(fgh_post enhancements "$n")
+              eventually 60 "post $p is synced" jget post "$p" '{.metadata.name}'
+              fgh "milestone 41" PUT "/_fake/repos/$GH_ORG/enhancements/milestones/41" '{"title":"Hedy: 2.0","dueOn":"2027-01-31T00:00:00Z"}'
+              fgh "the issue goes on it" PATCH "/_fake/repos/$GH_ORG/enhancements/issues/$n" '{"milestone":41}'
+              r=$GH_ORG.enhancements.41
+              eventually 60 "release $r links the post" is "$p" jget release "$r" '{.status.posts[0]}'
+              is "Hedy 2.0" jget release "$r" '{.status.codename} {.status.version}' || fail "release: $(jget release "$r" '{.status}')"
+              fgh "the milestone closes" PUT "/_fake/repos/$GH_ORG/enhancements/milestones/41" '{"state":"CLOSED"}'
+              eventually 60 "the release ships" is true jget release "$r" '{.status.shipped}'
+              eventually 60 "and so does the post" is released jget post "$p" '{.status.delivery.stage}'
+
+    - name: changelog
+      try:
+        - script:
+            shell: bash
+            content: |
+              . ../lib.sh
+              fake_connect
+              p=$(fgh_post gh-delivery 1)
+              fgh "a changelog discussion linking the parent issue" PUT "/_fake/repos/$GH_ORG/changelog/discussions/5" \
+                "{\"title\":\"Wildcard certificates ship\",\"body\":\"Ships $GH_ORG/gh-delivery#1.\",\"category\":\"changelog\"}"
+              e=$GH_ORG.changelog.5
+              eventually 60 "entry $e links the post" is "$p" jget changelogentry "$e" '{.status.posts[0]}'
+              eventually 60 "which is then released" is released jget post "$p" '{.status.delivery.stage}'

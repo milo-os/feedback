@@ -16,7 +16,8 @@ MILO=${MILO_URL:-https://localhost:30443}
 FB=apis/feedback.miloapis.com/v1alpha1
 INFRA_KUBECONFIG=${INFRA_KUBECONFIG:-$REPO_DIR/.test-infra/kubeconfig}
 OUT=$(mktemp)
-trap 'rm -f "$OUT"' EXIT
+FAKE_PF_PID=
+trap 'rm -f "$OUT"; [ -z "$FAKE_PF_PID" ] || kill "$FAKE_PF_PID" 2>/dev/null || true' EXIT
 
 token() {
   case $1 in
@@ -92,6 +93,9 @@ jget() { milo get "$1.feedback.miloapis.com" "$2" -o "jsonpath=$3"; }
 # is <want> <command...>: true when the command prints want.
 is() { local want=$1; shift; [ "$("$@" 2>/dev/null)" = "$want" ]; }
 
+# has <command...>: true when the command prints something.
+has() { [ -n "$("$@" 2>/dev/null)" ]; }
+
 # gone <kind> <name>: true when the object doesn't exist.
 gone() { ! milo get "$1.feedback.miloapis.com" "$2" >/dev/null 2>&1; }
 
@@ -144,4 +148,66 @@ minio_ls() {
   infra -n feedback-system logs "$pod"
   infra -n feedback-system delete pod "$pod" --wait=false >/dev/null
   [ "$phase" = Succeeded ] || { echo "mc ls failed ($phase)" >&2; return 1; }
+}
+
+# The fake GitHub (test/fakegithub) runs in the cluster as fake-github. Its
+# org is feedback-e2e (installation 100), seeded from
+# config/overlays/e2e/fake-github-seed.yaml; its /_fake/ API is documented
+# in test/fakegithub/doc.go.
+GH_ORG=feedback-e2e
+
+# fake_connect: port-forwards to the fake GitHub. Call it at the top of a
+# script, not in a subshell; fake then reaches it.
+fake_connect() {
+  local log port i
+  log=$(mktemp)
+  infra -n feedback-system port-forward svc/fake-github 0:8080 >"$log" 2>&1 &
+  FAKE_PF_PID=$!
+  for ((i = 0; i < 100; i++)); do
+    port=$(sed -n 's/.*127\.0\.0\.1:\([0-9]*\).*/\1/p' "$log" | head -1)
+    [ -n "$port" ] && break
+    sleep 0.1
+  done
+  [ -n "$port" ] || fail "port-forward to fake-github: $(cat "$log")"
+  FAKE_GH="http://127.0.0.1:$port"
+}
+
+# fake <method> <path> [json body]: calls the fake GitHub's API; prints the
+# HTTP status, with the body in $OUT.
+fake() {
+  [ -n "${FAKE_GH:-}" ] || fail "fake: call fake_connect first"
+  curl -s -o "$OUT" -w '%{http_code}' -X "$1" -H 'Content-Type: application/json' ${3:+--data "$3"} "$FAKE_GH$2"
+}
+
+# fgh <what> <method> <path> [json body]: calls the fake GitHub's API and
+# fails unless it answers 2xx.
+fgh() {
+  local what=$1 code
+  shift
+  code=$(fake "$@")
+  case $code in
+    2*) echo "ok: $what ($code)" ;;
+    *) echo "FAIL: $what: HTTP $code" >&2; cat "$OUT" >&2; echo >&2; exit 1 ;;
+  esac
+}
+
+# fgh_repo <repo> [json]: creates or updates a repository in the fake's org,
+# with the Build and feedback:hide labels.
+fgh_repo() {
+  local body='{"labels":[{"name":"Build"},{"name":"feedback:hide"}]}'
+  fgh "repository $1" PUT "/_fake/repos/$GH_ORG/$1" "${2:-$body}"
+}
+
+# fgh_flush: waits until the fake has sent its queued webhooks.
+fgh_flush() { fgh "webhooks sent" POST /_fake/webhooks/flush; }
+
+# fgh_post <repo> <number>: the name of the post for an issue in the fake's org.
+fgh_post() { echo "$GH_ORG.$1.$2"; }
+
+# fake_jq <filter> <method> <path>: a field of the fake's answer.
+fake_jq() {
+  local f=$1
+  shift
+  [ "$(fake "$@")" = 200 ] || return 1
+  jq -r "$f" "$OUT"
 }

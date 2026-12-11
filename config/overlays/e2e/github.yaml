@@ -1,0 +1,202 @@
+# The GitHub side of e2e, with no GitHub: feedback-sync and feedback-webhook
+# run against a fake GitHub API (test/fakegithub) and a plain JetStream
+# server, so the whole path from an issue to a post, and back for approved
+# submissions and votes, runs in the kind cluster.
+#
+#   - fake-github answers the GitHub App's REST and GraphQL calls from an
+#     in-memory model the tests seed through its /_fake/ API, and sends the
+#     webhooks GitHub would, signed, to feedback-webhook.
+#   - nats is a single JetStream server without TLS. The nats-streams Job
+#     creates the stream and consumer that config/nats-streams describes for
+#     NACK, with the same settings.
+#   - feedback-webhook and feedback-sync use the production code and
+#     flags, except that they reach NATS without TLS, GitHub at fake-github,
+#     and Milo with static tokens (as the operator does here).
+#   - The feedback-github-app Secret (app ID, private key, webhook secret)
+#     is made by hack/e2e/deploy.sh with a throwaway key.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fake-github
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: fake-github
+  template:
+    metadata:
+      labels:
+        app: fake-github
+    spec:
+      containers:
+        - name: fake-github
+          image: ghcr.io/milo-os/feedback-fake-github:e2e
+          imagePullPolicy: IfNotPresent
+          args:
+            - --listen=:8080
+            - --app-id=1
+            - --app-slug=feedback-e2e
+            - --webhook-url=http://feedback-webhook.feedback-system.svc.cluster.local:8080/webhook
+            - --webhook-secret-file=/etc/feedback/github/webhook-secret
+            - --seed=/etc/fake-github/seed.yaml
+          ports:
+            - {containerPort: 8080, name: http}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+          volumeMounts:
+            - {name: github-app, mountPath: /etc/feedback/github, readOnly: true}
+            - {name: seed, mountPath: /etc/fake-github, readOnly: true}
+      volumes:
+        - name: github-app
+          secret:
+            secretName: feedback-github-app
+        - name: seed
+          configMap:
+            name: fake-github-seed
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fake-github
+spec:
+  selector:
+    app: fake-github
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nats
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nats
+  template:
+    metadata:
+      labels:
+        app: nats
+    spec:
+      containers:
+        - name: nats
+          image: nats:2.10.24-alpine
+          args: ["--jetstream", "--store_dir=/data", "--http_port=8222"]
+          ports:
+            - {containerPort: 4222, name: client}
+            - {containerPort: 8222, name: monitor}
+          readinessProbe:
+            httpGet: {path: "/healthz?js-enabled-only=true", port: monitor}
+            periodSeconds: 2
+          volumeMounts:
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nats
+spec:
+  selector:
+    app: nats
+  ports:
+    - {name: client, port: 4222, targetPort: client}
+---
+# config/nats-streams, made with the nats CLI rather than NACK.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: nats-streams
+spec:
+  backoffLimit: 20
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: nats
+          image: natsio/nats-box:0.16.0
+          command: ["sh", "-ec"]
+          args:
+            - |
+              export NATS_URL=nats://nats.feedback-system.svc.cluster.local:4222
+              nats stream info FEEDBACK_GITHUB >/dev/null 2>&1 || nats stream add FEEDBACK_GITHUB \
+                --subjects 'feedback.github.>' --retention work --storage file --max-age 24h \
+                --max-bytes 1073741824 --max-msg-size 4096 --discard old --dupe-window 1h \
+                --replicas 1 --defaults
+              nats consumer info FEEDBACK_GITHUB feedback-sync >/dev/null 2>&1 || nats consumer add FEEDBACK_GITHUB feedback-sync \
+                --pull --filter 'feedback.github.>' --deliver all --ack explicit --wait 2m \
+                --max-deliver 8 --max-pending 256 --replay instant --defaults
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: feedback-webhook
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: feedback-webhook
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: feedback-webhook
+  template:
+    metadata:
+      labels:
+        app: feedback-webhook
+    spec:
+      serviceAccountName: feedback-webhook
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: webhook
+          image: ghcr.io/milo-os/feedback:e2e
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          command: [/feedback, webhook]
+          args:
+            - --milo-kubeconfig=/etc/kubernetes/milo/kubeconfig
+            - --github-webhook-secret-file=/etc/feedback/github/webhook-secret
+            - --nats-url=nats://nats.feedback-system.svc.cluster.local:4222
+            - --zap-log-level=debug
+          ports:
+            - {containerPort: 8080, name: http}
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+          volumeMounts:
+            - {name: github-app, mountPath: /etc/feedback/github, readOnly: true}
+            - {name: milo-kubeconfig, mountPath: /etc/kubernetes/milo, readOnly: true}
+            - {name: milo-ca, mountPath: /etc/kubernetes/pki/trust, readOnly: true}
+      volumes:
+        - name: github-app
+          secret:
+            secretName: feedback-github-app
+        - name: milo-kubeconfig
+          secret:
+            secretName: feedback-webhook-milo-kubeconfig
+        - name: milo-ca
+          configMap:
+            name: milo-ca
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: feedback-webhook
+spec:
+  selector:
+    app: feedback-webhook
+  ports:
+    - {name: http, port: 8080, targetPort: http}

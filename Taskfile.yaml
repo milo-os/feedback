@@ -157,12 +157,13 @@ tasks:
       - hack/e2e/milo-identities.sh
 
   e2e:build:
-    desc: Build the feedback image and load it into the cluster
+    desc: Build the feedback and fake GitHub images and load them into the cluster
     cmds:
       - task: docker-build
         vars:
           IMAGE_TAG: "{{.E2E_IMAGE_TAG}}"
-      - kind load docker-image "{{.IMAGE_NAME}}:{{.E2E_IMAGE_TAG}}" --name "{{.TEST_INFRA_CLUSTER_NAME}}"
+      - docker build -f test/fakegithub/Dockerfile -t "{{.IMAGE_NAME}}-fake-github:{{.E2E_IMAGE_TAG}}" .
+      - kind load docker-image "{{.IMAGE_NAME}}:{{.E2E_IMAGE_TAG}}" "{{.IMAGE_NAME}}-fake-github:{{.E2E_IMAGE_TAG}}" --name "{{.TEST_INFRA_CLUSTER_NAME}}"
 
   e2e:deploy:
     desc: Install feedback in Milo and run the operator, uploads and MinIO in the cluster
@@ -173,12 +174,12 @@ tasks:
       IMAGE: "{{.IMAGE_NAME}}:{{.E2E_IMAGE_TAG}}"
 
   e2e:redeploy:
-    desc: Rebuild the feedback image and restart the operator and uploads
+    desc: Rebuild the images and restart feedback's deployments
     cmds:
       - task: e2e:build
       - task: e2e:deploy
-      - task test-infra:kubectl -- -n feedback-system rollout restart deployment/feedback-operator deployment/feedback-uploads
-      - task test-infra:kubectl -- -n feedback-system rollout status deployment/feedback-operator deployment/feedback-uploads --timeout=180s
+      - task test-infra:kubectl -- -n feedback-system rollout restart deployment/feedback-operator deployment/feedback-uploads deployment/feedback-sync deployment/feedback-webhook deployment/fake-github
+      - task test-infra:kubectl -- -n feedback-system rollout status deployment/feedback-operator deployment/feedback-uploads deployment/feedback-sync deployment/feedback-webhook deployment/fake-github --timeout=180s
 
   e2e:test:
     desc: Run the chainsaw end-to-end tests (pass test directories after --)

@@ -1,0 +1,40 @@
+# The FeedbackSource for the fake GitHub's feedback-e2e org (test/fakegithub),
+# which hack/e2e/deploy.sh seeds: its installation, an enhancements
+# repository with the Feedback issue type, and project 1 with Status and
+# Votes fields. Write-back creates approved submissions' issues in
+# feedback-e2e/enhancements. Tests make their own issues, in repositories of
+# their own where they need to, so they don't see each other's.
+apiVersion: feedback.miloapis.com/v1alpha1
+kind: FeedbackSource
+metadata:
+  name: feedback-e2e
+spec:
+  github:
+    org: feedback-e2e
+    installationID: 100
+    repositories:
+      include: ["*"]
+      exclude: ["private-*"]
+    issues:
+      issueTypes: ["Feedback", "Enhancement"]
+      labels: ["Build"]
+      excludeLabels: ["feedback:hide"]
+    project:
+      owner: feedback-e2e
+      number: 1
+      statusField: Status
+      votesField: Votes
+    milestones:
+      repository: enhancements
+    changelog:
+      repository: changelog
+      discussionCategory: changelog
+  statusMapping:
+    "": none
+    "Backlog": backlog
+    "Planning": planning
+    "On Deck": on-deck
+    "In progress": in-progress
+    "Done": shipped
+  categoryMapping:
+    "Build": build

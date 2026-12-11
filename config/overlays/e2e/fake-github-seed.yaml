@@ -1,0 +1,35 @@
+# What the fake GitHub (test/fakegithub) starts with in e2e: the
+# feedback-e2e org that config/overlays/e2e/milo/feedbacksource.yaml syncs,
+# with the app installed (installation 100). Tests add their own issues,
+# through the fake's /_fake/ API, in repositories of their own where they
+# need to.
+orgs:
+  - login: feedback-e2e
+    installationId: 100
+    issueTypes: [Feedback, Enhancement, Bug]
+  # An org without the app: its public issues can still be read.
+  - login: feedback-e2e-other
+repos:
+  - org: feedback-e2e
+    name: enhancements
+    labels:
+      - name: Build
+      - name: feedback:hide
+  - org: feedback-e2e
+    name: changelog
+    discussionCategories:
+      - name: Changelog
+  # Private: nothing in it may reach a post.
+  - org: feedback-e2e
+    name: private-notes
+    visibility: PRIVATE
+projects:
+  - org: feedback-e2e
+    number: 1
+    title: Enhancements
+    fields:
+      - name: Status
+        dataType: SINGLE_SELECT
+        options: [Backlog, Planning, On Deck, In progress, Done]
+      - name: Votes
+        dataType: NUMBER

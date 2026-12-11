@@ -1,0 +1,88 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: write-back
+spec:
+  # Alone, so the failure the lost-answer step injects meets its own
+  # createIssue, not another test's.
+  concurrent: false
+  description: |
+    feedback-sync's writes to the fake GitHub (--write-back):
+
+      - An approved submission becomes exactly one issue in
+        feedback-e2e/enhancements, of type Feedback, from the staff-written
+        public title and body only, with a footer linking the staff portal.
+        Its post syncs back, the submission links it, and the submitter's
+        vote reaches the project's Votes field.
+      - When GitHub creates the issue but the answer is lost, the retry
+        finds that issue instead of creating a second.
+  steps:
+    - name: approve
+      try:
+        - script:
+            shell: bash
+            content: |
+              . ../lib.sh
+              fake_connect
+              # The fake keeps its logs between runs; this test runs alone.
+              fgh "clear the write log" DELETE /_fake/writes
+              fgh "clear injected failures" DELETE /_fake/failures
+              submit test-user e2e-wb-approve
+              eventually 60 "the review exists" jget submissionreview e2e-wb-approve '{.metadata.name}'
+              expect 200 "staff-user approves" staff-user PATCH "$(url platform submissionreviews/e2e-wb-approve)" \
+                '{"spec":{"decision":"Approved","publicTitle":"Write-back e2e: approve","publicBody":"A public summary, written by staff."}}'
+              eventually 90 "feedback-sync records the issue" has jget submissionreview e2e-wb-approve '{.status.issue.number}'
+              n=$(jget submissionreview e2e-wb-approve '{.status.issue.number}')
+              created=$(fake_jq '[.[] | select(.title == "Write-back e2e: approve")] | length' GET '/_fake/writes?op=createIssue')
+              [ "$created" = 1 ] || fail "$created issues created, want 1"
+              body=$(fake_jq .body GET "/_fake/repos/$GH_ORG/enhancements/issues/$n")
+              type=$(fake_jq .type GET "/_fake/repos/$GH_ORG/enhancements/issues/$n")
+              [ "$type" = Feedback ] || fail "issue type $type"
+              case $body in *"A public summary, written by staff."*"staff.example.test/feedback/submissions/e2e-wb-approve"*) ;; *) fail "body: $body" ;; esac
+              case $body in *"Sent by the feedback e2e tests"*|*test-user*) fail "the private submission reached GitHub: $body" ;; esac
+              echo "ok: one issue, #$n, with only the public text"
+
+              p=$(fgh_post enhancements "$n")
+              eventually 90 "its post is synced and linked" is e2e-wb-approve jget post "$p" '{.metadata.annotations.feedback\.miloapis\.com/submission}'
+              eventually 60 "the submission links the post" is "$p" jget submission e2e-wb-approve '{.status.postRef.name}'
+              eventually 60 "the submitter votes on it" jget vote "$p.test-user" '{.metadata.name}'
+              eventually 60 "the post counts the vote" is 1 jget post "$p" '{.status.votes.total}'
+              eventually 90 "the issue is on the project" has jget submissionreview e2e-wb-approve '{.status.issue.projectItem}'
+              eventually 90 "with the post's votes" is 1 fake_jq '.projectItems[0].values.Votes' GET "/_fake/repos/$GH_ORG/enhancements/issues/$n"
+      cleanup:
+        - script:
+            shell: bash
+            content: |
+              . ../lib.sh
+              fake_connect
+              for s in e2e-wb-approve e2e-wb-lost; do
+                n=$(jget submissionreview $s '{.status.issue.number}' 2>/dev/null || true)
+                if [ -n "$n" ]; then
+                  cleanup_posts "$(fgh_post enhancements "$n")"
+                  fake DELETE "/_fake/repos/$GH_ORG/enhancements/issues/$n" >/dev/null || true
+                fi
+                milo delete submissions.feedback.miloapis.com $s --ignore-not-found --wait=false || true
+                milo delete submissionreviews.feedback.miloapis.com $s --ignore-not-found --wait=false || true
+              done
+
+    - name: lost-answer
+      try:
+        - script:
+            shell: bash
+            content: |
+              . ../lib.sh
+              fake_connect
+              fgh "clear the write log" DELETE /_fake/writes
+              submit test-user e2e-wb-lost
+              eventually 60 "the review exists" jget submissionreview e2e-wb-lost '{.metadata.name}'
+              fgh "GitHub creates the next issue but its answer is lost" POST /_fake/failures \
+                '{"match":"createIssue","mode":"http","status":502,"after":true}'
+              expect 200 "staff-user approves" staff-user PATCH "$(url platform submissionreviews/e2e-wb-lost)" \
+                '{"spec":{"decision":"Approved","publicTitle":"Write-back e2e: lost answer","publicBody":"Created once."}}'
+              eventually 90 "feedback-sync records the issue" has jget submissionreview e2e-wb-lost '{.status.issue.number}'
+              sleep 5
+              created=$(fake_jq '[.[] | select(.title == "Write-back e2e: lost answer")] | length' GET '/_fake/writes?op=createIssue')
+              [ "$created" = 1 ] || fail "$created issues created after the lost answer, want 1"
+              echo "ok: the retry found the issue instead of creating another"
+              hits=$(fake_jq '[.[] | select(.match == "createIssue")] | length' GET /_fake/failures)
+              [ "$hits" = 0 ] || fail "the lost-answer failure wasn't used: $(cat "$OUT")"

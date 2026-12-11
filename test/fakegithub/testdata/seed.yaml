@@ -1,0 +1,94 @@
+# An example seed: one org with the app installed, a public repository with
+# issues on a project and a milestone, a private one, and a changelog.
+orgs:
+  - login: datum-cloud
+    installationId: 1
+    issueTypes: [Bug, Feature, Enhancement]
+  # Another org, without the app, whose public issues can still be read.
+  - login: milo-os
+repos:
+  - org: datum-cloud
+    name: enhancements
+    labels:
+      - name: Build
+      - name: feedback:hide
+  - org: datum-cloud
+    name: secret
+    visibility: PRIVATE
+  - org: datum-cloud
+    name: changelog
+    discussionCategories:
+      - name: Changelog
+  - org: milo-os
+    name: milo
+milestones:
+  - org: datum-cloud
+    repo: enhancements
+    number: 1
+    title: "2026.12"
+    dueOn: "2026-12-31T00:00:00Z"
+pullRequests:
+  - org: datum-cloud
+    repo: enhancements
+    number: 10
+    title: Faster builds
+    state: MERGED
+issues:
+  - org: datum-cloud
+    repo: enhancements
+    number: 1
+    title: Faster builds
+    body: Builds take too long.
+    type: Feature
+    labels: [Build]
+    milestone: 1
+    createdAt: "2026-09-01T12:00:00Z"
+    thumbsUp: 3
+    closingPullRequests:
+      - {org: datum-cloud, repo: enhancements, number: 10}
+    subIssues:
+      - {org: datum-cloud, repo: enhancements, number: 2}
+  - org: datum-cloud
+    repo: enhancements
+    number: 2
+    title: Cache dependencies
+    type: Enhancement
+    createdAt: "2026-09-02T12:00:00Z"
+  - org: datum-cloud
+    repo: enhancements
+    number: 3
+    title: Not for the roadmap
+    type: Bug
+    labels: [feedback:hide]
+  - org: datum-cloud
+    repo: secret
+    number: 1
+    title: Private
+    type: Feature
+projects:
+  - org: datum-cloud
+    number: 1
+    title: Roadmap
+    fields:
+      - name: Status
+        dataType: SINGLE_SELECT
+        options: [Todo, In progress, Done]
+      - name: Votes
+        dataType: NUMBER
+projectItems:
+  - org: datum-cloud
+    project: 1
+    issue: {org: datum-cloud, repo: enhancements, number: 1}
+    values: {Status: In progress}
+  - org: datum-cloud
+    project: 1
+    issue: {org: datum-cloud, repo: enhancements, number: 2}
+    values: {Status: Todo}
+discussions:
+  - org: datum-cloud
+    repo: changelog
+    number: 1
+    title: December release
+    body: Builds are faster.
+    category: changelog
+    thumbsUp: 2
