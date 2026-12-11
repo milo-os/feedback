@@ -539,7 +539,8 @@ What runs where:
   `feedback-webhook`, which queues them on a plain JetStream server (`nats`,
   with the stream and consumer `config/nats-streams` describes).
   `feedback-sync` consumes them and sweeps against the fake, with
-  `--write-back` to `feedback-e2e/enhancements` and a 20s 👍 sweep. The fake
+  `--write-back` to `feedback-e2e/enhancements`, a 15s incremental sweep and
+  a 20s 👍 sweep. The fake
   starts with the `feedback-e2e` org (`fake-github-seed.yaml`), which the
   `feedback-e2e` FeedbackSource in `config/overlays/e2e/milo` syncs; tests
   add issues, reactions, project items, milestones and discussions through
@@ -570,9 +571,9 @@ context.
 | `hidden-posts` | hidden posts invisible to users, visible to staff, no votes on them |
 | `merge-chain` | votes moved along merge chains; a hidden target keeps them, with a condition and no hot loop |
 | `submissions` | review created, reviewer recorded, Rejected carried out, Approved through write-back to a post |
-| `github-sync` | issue to post through webhook, JetStream and sync; edits; project Status to state and stage; 👍 through the sweep; hiding label, private repository and repository made private |
+| `github-sync` | issue to post through webhook, JetStream and sync; edits; project Status to state and stage; 👍 through the sweep; hiding label, private repository (through webhook and sweep) and repository made private |
 | `github-delivery` | sub-issue work to picked-up; milestone to release, shipped to released; changelog discussion to entry |
-| `write-back` | approval to exactly one issue with only the public text, its post linked, the vote on the project; a lost createIssue answer retried without a second issue |
+| `write-back` | approval to exactly one issue with only the public text, its post linked, the vote on the project; a lost createIssue answer retried without a second issue (sync logs that it found it) |
 | `rate-limit` | 429 after the submission limit (`--submission-window=30s` here) |
 | `attachments` | upload, attach, copy, download and delete through `feedback-uploads` and MinIO, called from inside the cluster |
 | `security` | MoveToSecurity leaves an unrelated report with the target name alone, then moves once it's gone |

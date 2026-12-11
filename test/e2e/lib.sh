@@ -93,6 +93,10 @@ jget() { milo get "$1.feedback.miloapis.com" "$2" -o "jsonpath=$3"; }
 # is <want> <command...>: true when the command prints want.
 is() { local want=$1; shift; [ "$("$@" 2>/dev/null)" = "$want" ]; }
 
+# later <time> <command...>: true when the command prints an RFC 3339 UTC
+# time after <time>.
+later() { local t=$1 v; shift; v=$("$@" 2>/dev/null) && [[ -n $v && $v > $t ]]; }
+
 # has <command...>: true when the command prints something.
 has() { [ -n "$("$@" 2>/dev/null)" ]; }
 

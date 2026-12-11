@@ -42,6 +42,7 @@ spec:
               fake DELETE "/_fake/repos/$GH_ORG/gh-delivery" >/dev/null || true
               fake DELETE "/_fake/repos/$GH_ORG/enhancements/milestones/41" >/dev/null || true
               fake DELETE "/_fake/repos/$GH_ORG/changelog/discussions/5" >/dev/null || true
+              rm -f "${TMPDIR:-/tmp}/feedback-e2e-delivery-issue"
               [ -z "$n" ] || fake DELETE "/_fake/repos/$GH_ORG/enhancements/issues/$n" >/dev/null || true
               cleanup_posts "$(fgh_post gh-delivery 1)" ${n:+"$(fgh_post enhancements "$n")"}
               milo delete releases.feedback.miloapis.com "$GH_ORG.enhancements.41" --ignore-not-found --wait=false || true
@@ -54,6 +55,9 @@ spec:
             content: |
               . ../lib.sh
               fake_connect
+              # Set only once this run's issue exists, so cleanup never
+              # deletes another run's.
+              rm -f "${TMPDIR:-/tmp}/feedback-e2e-delivery-issue"
               fgh "an issue in the milestones repository" POST "/_fake/repos/$GH_ORG/enhancements/issues" '{"title":"Regional VPC attachments","type":"Feedback","labels":["Build"]}'
               n=$(jqo .number)
               echo "$n" > "${TMPDIR:-/tmp}/feedback-e2e-delivery-issue"

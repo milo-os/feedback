@@ -17,8 +17,9 @@
 #     component.
 #   - GitHub is test/fakegithub (github.yaml), with feedback-webhook and a
 #     plain JetStream server, so feedback-sync runs too: one replica, with
-#     write-back to the fake org's enhancements repository, and a 20s 👍
-#     sweep, since reactions send no webhook.
+#     write-back to the fake org's enhancements repository, a 20s 👍
+#     sweep, since reactions send no webhook, and a 15s incremental sweep,
+#     so tests can check the sweep path as well as the webhook one.
 #   - One replica each, and a 30s submission window so the rate limit test
 #     doesn't wait 10 minutes. The limit itself is the default.
 apiVersion: kustomize.config.k8s.io/v1beta1
@@ -67,6 +68,9 @@ patches:
       - op: add
         path: /spec/template/spec/containers/0/args/-
         value: --reactions-sweep-interval=20s
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --sweep-interval=15s
       - op: add
         path: /spec/template/spec/containers/0/args/-
         value: --write-back

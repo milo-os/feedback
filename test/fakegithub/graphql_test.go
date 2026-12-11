@@ -41,21 +41,25 @@ func TestGraphQLExecutor(t *testing.T) {
 	_, out := gql(t, e, `query($o: String = "datum-cloud", $skip: Boolean!) {
   a: repository(owner: $o, name: "enhancements") {
     __typename
-    one: issue(number: 1) { ...f title @include(if: $skip) }
+    one: issue(number: 1) { ...f title @include(if: $skip) ...g @include(if: $skip) state }
     two: issue(number: 2) { ... on Issue { number } ... on PullRequest { merged } }
   }
   b: repository(owner: "milo-os", name: "milo") { owner { ... on Organization { login } ... on User { login } } }
   node(id: "nope") { id }
 }
-fragment f on Node { id ... on Issue { number author { __typename login } } }`, map[string]any{"skip": false})
+fragment f on Node { id ... on Issue { number author { __typename login } } }
+fragment g on Issue { closed }`, map[string]any{"skip": false})
 	got := jsonString(out["data"])
 	for _, want := range []string{`"__typename":"Repository"`, `"two":{"number":2}`, `"b":{"owner":{"login":"milo-os"}}`, `"node":null`, `"author":{"__typename":"User","login":"octocat"}`} {
 		if !strings.Contains(got, want) {
 			t.Errorf("data %s doesn't have %s", got, want)
 		}
 	}
-	if strings.Contains(got, "title") {
+	if strings.Contains(got, "title") || strings.Contains(got, "closed") {
 		t.Errorf("@include(if: false) field returned: %s", got)
+	}
+	if !strings.Contains(got, `"state":"OPEN"`) {
+		t.Errorf("a field after an @include(if: false) one was dropped: %s", got)
 	}
 	errs := jsonString(out["errors"])
 	if !strings.Contains(errs, `"path":["node"],"type":"NOT_FOUND"`) {

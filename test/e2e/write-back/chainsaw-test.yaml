@@ -55,6 +55,9 @@ spec:
             content: |
               . ../lib.sh
               fake_connect
+              # A failure lost-answer armed but never used would meet the
+              # next test's createIssue.
+              fake DELETE /_fake/failures >/dev/null || true
               for s in e2e-wb-approve e2e-wb-lost; do
                 n=$(jget submissionreview $s '{.status.issue.number}' 2>/dev/null || true)
                 if [ -n "$n" ]; then
@@ -86,3 +89,7 @@ spec:
               echo "ok: the retry found the issue instead of creating another"
               hits=$(fake_jq '[.[] | select(.match == "createIssue")] | length' GET /_fake/failures)
               [ "$hits" = 0 ] || fail "the lost-answer failure wasn't used: $(cat "$OUT")"
+              infra -n feedback-system logs deploy/feedback-sync --since=5m |
+                grep 'Recorded the issue' | grep '"submission":"e2e-wb-lost"' | grep -q '"result":"found"' ||
+                fail "feedback-sync didn't log that the retry found e2e-wb-lost's issue"
+              echo "ok: feedback-sync logged that the retry found the issue"
