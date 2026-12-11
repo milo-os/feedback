@@ -75,7 +75,11 @@ spec:
 
               fgh "a private repository" PUT "/_fake/repos/$GH_ORG/gh-secret" '{"visibility":"PRIVATE","labels":[{"name":"Build"}]}'
               fgh "issue in it" PUT "/_fake/repos/$GH_ORG/gh-secret/issues/1" '{"title":"Private plans","type":"Feedback","labels":["Build"]}'
+              t=$(date -u +%Y-%m-%dT%H:%M:%SZ)
               fgh_flush
-              sleep 15
+              # Both paths: the webhook, and a search sweep that started
+              # after the issue existed (--sweep-interval is 15s here).
+              eventually 60 "a sweep that started after the issue finishes" \
+                later "$t" jget feedbacksource "$GH_ORG" '{.status.lastReconcile.startedAt}'
               gone post "$(fgh_post gh-secret 1)" || fail "an issue in a private repository became a post"
               echo "ok: no post for the private issue"

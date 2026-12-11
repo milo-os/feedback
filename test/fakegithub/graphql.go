@@ -203,8 +203,11 @@ func (ex *executor) collect(typ string, ss ast.SelectionSet, out *[]*collected, 
 		switch x := sel.(type) {
 		case *ast.Field:
 			ok, err := ex.included(x.Directives)
-			if err != nil || !ok {
+			if err != nil {
 				return err
+			}
+			if !ok {
+				continue
 			}
 			key := x.Alias
 			if key == "" {
@@ -235,8 +238,11 @@ func (ex *executor) collect(typ string, ss ast.SelectionSet, out *[]*collected, 
 			}
 		case *ast.FragmentSpread:
 			ok, err := ex.included(x.Directives)
-			if err != nil || !ok {
+			if err != nil {
 				return err
+			}
+			if !ok {
+				continue
 			}
 			def := ex.doc.Fragments.ForName(x.Name)
 			if def == nil {
