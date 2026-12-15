@@ -23,8 +23,9 @@ stores attachments. Activity and search are configured. `feedback-sync`
 syncs posts from GitHub issues, releases from milestones and changelog
 entries from discussions, on a periodic sweep and from webhooks that
 `feedback-webhook` queues, and with `--write-back` creates the issues for
-approved submissions and writes vote totals to the project. Triage,
-notifications and digests are tracked as sub-issues of the epics.
+approved submissions and writes vote totals to the project. The rest of
+triage (after its security check), notifications and digests are tracked as
+sub-issues of the epics.
 
 | Resource | Who writes it | Who reads it |
 | --- | --- | --- |
@@ -74,6 +75,11 @@ decided on a `SubmissionReview`.
 
 - **Admission** (`submission` webhook): the sender's email must be verified, and each user can send at most `--submission-limit` (default 5) per `--submission-window` (default 10 minutes), counted from the cache. A `Merged` review decision must name a post that exists, isn't hidden and isn't merged (`submissionreview` webhook).
 - **`submission` reconciler.** It creates each submission's `SubmissionReview`, owned by the submission so Milo's garbage collector deletes it with the submission, and sets the phase to `PendingReview`.
+- **Security check.** The same reconciler then checks whether the submission reads like a vulnerability report, and writes the result to the review's `status.triage`.
+  - **Where it runs.** Inside the operator, with no outside call (`internal/triage`). It is a word match on the title and body: it flags text that names a vulnerability or an attack, or that mentions something private (a token, a password) close to a sign it got out.
+  - **What the result means.** `status.triage` being set says the check has run; `likelySecurityIssue` says it flagged the submission. Until `triage` is set, and while the flag is, nothing may send the submission's text or attachments to the AI gateway, an AI assistant or any other outside service.
+  - **It leans towards flagging.** A wrong flag costs staff a glance; a miss could put a vulnerability in a public issue. Staff still read every submission, and move a real one with `MoveToSecurity`.
+  - **Not built yet.** Similar posts, the draft from the AI gateway and the fraud score, the rest of `status.triage`.
 - **`submission-review` reconciler.** It carries out the staff decision:
   - `Rejected` copies the reason to the submission.
   - `Merged` has the submitter follow (`reason: merged`) and vote on the post.

@@ -334,6 +334,60 @@ func TestSubmissionReviews(t *testing.T) {
 		phase("sub-new", v1.SubmissionPhasePendingReview, "")
 	})
 
+	// triaged waits for the security check's result on a review.
+	triaged := func(name string) *v1.SubmissionTriage {
+		var got *v1.SubmissionTriage
+		eventually(t, "triage of "+name, func() error {
+			var r v1.SubmissionReview
+			if err := c.Get(ctx, types.NamespacedName{Name: name}, &r); err != nil {
+				return err
+			}
+			if r.Status.Triage == nil {
+				return errorf("not triaged yet")
+			}
+			got = r.Status.Triage
+			return nil
+		})
+		return got
+	}
+
+	t.Run("the security check runs on every submission, and its result says so", func(t *testing.T) {
+		// Ordinary feedback is marked as checked, with no flag.
+		if tr := triaged("sub-new"); tr.LikelySecurityIssue {
+			t.Errorf("ordinary feedback was flagged: %+v", tr)
+		}
+
+		s := &v1.Submission{
+			ObjectMeta: metav1.ObjectMeta{Name: "sub-vuln"},
+			Spec: v1.SubmissionSpec{UserRef: v1.UserReference{Name: "u1"}, Kind: v1.SubmissionKindBug,
+				Title: "Invoices", Body: "I can open other customers' invoices by changing the ID in the URL.",
+				Context: v1.SubmissionContext{Client: v1.ClientPortal}},
+		}
+		if err := c.Create(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+		if tr := triaged("sub-vuln"); !tr.LikelySecurityIssue {
+			t.Errorf("a vulnerability report wasn't flagged: %+v", tr)
+		}
+		phase("sub-vuln", v1.SubmissionPhasePendingReview, "")
+	})
+
+	t.Run("a decision keeps the check's result", func(t *testing.T) {
+		triaged("sub-vuln")
+		decide("sub-vuln", v1.SubmissionReviewSpec{Decision: v1.ReviewDecisionRejected, Reason: "Sent to security instead"})
+		phase("sub-vuln", v1.SubmissionPhaseRejected, "")
+		eventually(t, "sub-vuln applied with its flag", func() error {
+			var r v1.SubmissionReview
+			if err := c.Get(ctx, types.NamespacedName{Name: "sub-vuln"}, &r); err != nil {
+				return err
+			}
+			if !r.Status.Applied || r.Status.Triage == nil || !r.Status.Triage.LikelySecurityIssue {
+				return errorf(fmt.Sprintf("applied %v, triage %+v", r.Status.Applied, r.Status.Triage))
+			}
+			return nil
+		})
+	})
+
 	t.Run("rejected", func(t *testing.T) {
 		submit("sub-rej", "u1")
 		decide("sub-rej", v1.SubmissionReviewSpec{Decision: v1.ReviewDecisionRejected, Reason: "Out of scope"})
