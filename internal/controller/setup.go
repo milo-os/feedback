@@ -29,6 +29,9 @@ type Options struct {
 	Now func() time.Time
 	// Files is the attachments bucket. Nil leaves attachments alone.
 	Files *attachments.Store
+	// Retention is how long a decided submission keeps its attachments.
+	// Zero keeps them until the submission is deleted.
+	Retention time.Duration
 }
 
 func (o Options) now() time.Time {
@@ -48,6 +51,7 @@ func Setup(ctx context.Context, mgr ctrl.Manager, o Options) error {
 		&VoteReconciler{Client: c, Options: o},
 		&MergeReconciler{Client: c},
 		&SubmissionReconciler{Client: c, Files: o.Files},
+		&RetentionReconciler{Client: c, Options: o},
 		&ReviewReconciler{Client: c},
 		&SecurityReportReconciler{Client: c, Options: o},
 		&MoveReconciler{Client: c, Options: o},

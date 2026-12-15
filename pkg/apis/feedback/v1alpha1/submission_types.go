@@ -127,6 +127,11 @@ type SubmissionStatus struct {
 	// PostRef is the post the submission became or was merged into.
 	// +optional
 	PostRef *PostReference `json:"postRef,omitempty"`
+	// AttachmentsDeletedAt is when the operator deleted the submission's
+	// attachments, a set time after its decision. spec.attachments still
+	// lists what they were, and none of them can be downloaded any more.
+	// +optional
+	AttachmentsDeletedAt *metav1.Time `json:"attachmentsDeletedAt,omitempty"`
 }
 
 // SubmissionList is a list of Submission.
