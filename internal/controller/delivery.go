@@ -142,8 +142,9 @@ type announce struct {
 //     the stage and history, and nothing is announced until it passes
 //     highestNotified again.
 //   - A changelog entry that links a work item but not the post is
-//     recorded in work.partShipped once, and announced as part-shipped
-//     while the post isn't released or closed.
+//     recorded in work.partShipped with the items it links, and announced
+//     as part-shipped while the post isn't released or closed, unless every
+//     item was announced before. A renamed entry takes over its old record.
 //   - A post's first delivery records its stage and part-shipped entries
 //     without announcing them: they happened before anyone could be told,
 //     as for posts that existed before delivery tracking.
@@ -189,20 +190,71 @@ func nextDelivery(post *v1.Post, stage v1.DeliveryStage, cause string, workEntri
 	}
 
 	shipping := stage != v1.DeliveryStageReleased && stage != v1.DeliveryStageClosed
+	work := map[string]bool{}
+	for _, ref := range workRefs(post) {
+		work[strings.ToLower(ref)] = true
+	}
+	current := map[string]bool{}
 	for _, e := range workEntries {
-		if slices.ContainsFunc(next.PartShipped, func(p v1.PartShipped) bool { return p.Changelog == e.Name }) {
+		current[e.Name] = true
+	}
+	announced := map[string]bool{}
+	for _, p := range next.PartShipped {
+		for _, it := range p.Items {
+			announced[it] = true
+		}
+	}
+	for _, e := range workEntries {
+		var items []string
+		for _, ref := range e.Status.IssueRefs {
+			if r := strings.ToLower(ref); work[r] {
+				items = append(items, r)
+			}
+		}
+		slices.Sort(items)
+		items = slices.Compact(items)
+		if i := slices.IndexFunc(next.PartShipped, func(p v1.PartShipped) bool { return p.Changelog == e.Name }); i >= 0 {
+			// Known: keep the items it links, so it is recognised if
+			// renamed.
+			next.PartShipped[i].Items = union(next.PartShipped[i].Items, items)
+			for _, it := range items {
+				announced[it] = true
+			}
 			continue
 		}
-		ps := v1.PartShipped{Changelog: e.Name, At: e.Status.PublishedAt}
+		if len(items) > 0 && !slices.ContainsFunc(items, func(it string) bool { return !announced[it] }) {
+			// Every item it links was announced: the entry was renamed, or
+			// another entry shipped the same work. A record whose entry no
+			// longer links the work moves to this one, so it names an entry
+			// that exists; nothing is announced either way.
+			if j := slices.IndexFunc(next.PartShipped, func(p v1.PartShipped) bool {
+				return !current[p.Changelog] && slices.ContainsFunc(p.Items, func(it string) bool { return slices.Contains(items, it) })
+			}); j >= 0 {
+				next.PartShipped[j].Changelog = e.Name
+				next.PartShipped[j].Items = union(next.PartShipped[j].Items, items)
+			}
+			continue
+		}
+		ps := v1.PartShipped{Changelog: e.Name, At: e.Status.PublishedAt, Items: items}
 		if ps.At.IsZero() {
 			ps.At = at
 		}
 		next.PartShipped = append(next.PartShipped, ps)
+		for _, it := range items {
+			announced[it] = true
+		}
 		if !first && shipping {
 			out = append(out, announce{event: v1.DigestEventPartShipped, changelog: e.Name})
 		}
 	}
 	return next, out
+}
+
+// union is a and b, sorted and once each.
+func union(a, b []string) []string {
+	out := append(slices.Clone(a), b...)
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // operatorDelivery is the part of a post's status.delivery the operator
@@ -398,7 +450,11 @@ func (r *DeliveryReconciler) applyDelivery(ctx context.Context, post *v1.Post, d
 	if len(d.PartShipped) > 0 {
 		list := make([]any, 0, len(d.PartShipped))
 		for _, p := range d.PartShipped {
-			list = append(list, map[string]any{"changelog": p.Changelog, "at": p.At.UTC().Format(time.RFC3339)})
+			rec := map[string]any{"changelog": p.Changelog, "at": p.At.UTC().Format(time.RFC3339)}
+			if len(p.Items) > 0 {
+				rec["items"] = p.Items
+			}
+			list = append(list, rec)
 		}
 		delivery["work"] = map[string]any{"partShipped": list}
 	}

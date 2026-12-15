@@ -54,6 +54,45 @@ type repo struct {
 	categories    []*discussionCategory
 	lastNumber    int32
 	lastMilestone int32
+	// files are the default branch's files, by path.
+	files map[string]*repoFile
+}
+
+// repoFile is a file on a repository's default branch, as of the last
+// commit to it.
+type repoFile struct {
+	repo *repo
+	path string
+	text string
+	// oid is the blob's object ID, and commit the last commit's.
+	oid, commit string
+	committedAt time.Time
+}
+
+// gitRef is a repository's default branch.
+type gitRef struct{ repo *repo }
+
+// gitCommit is the commit a default branch points at. The fake keeps no
+// history: a commit's history for a path is the file's last commit.
+type gitCommit struct {
+	repo        *repo
+	oid         string
+	committedAt time.Time
+}
+
+// defaultBranch is the name of every repository's default branch.
+const defaultBranch = "main"
+
+// head is the default branch's latest commit: the last commit to any file,
+// or the repository's creation.
+func (r *repo) head() *gitCommit {
+	c := &gitCommit{repo: r, oid: fmt.Sprintf("%040x", r.databaseID), committedAt: r.createdAt}
+	for _, f := range r.files {
+		if f.committedAt.After(c.committedAt) || f.committedAt.Equal(c.committedAt) && f.commit > c.oid {
+			c.oid, c.committedAt = f.commit, f.committedAt
+		}
+	}
+	return c
 }
 
 func (r *repo) fullName() string { return r.org.login + "/" + r.name }

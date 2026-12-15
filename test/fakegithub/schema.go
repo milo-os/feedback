@@ -110,6 +110,12 @@ func typeOf(v any) string {
 		return "Discussion"
 	case *discussionCategory:
 		return "DiscussionCategory"
+	case *repoFile:
+		return "Blob"
+	case *gitRef:
+		return "Ref"
+	case *gitCommit:
+		return "Commit"
 	case *reactionNode:
 		return "Reaction"
 	case *subIssuesSummary:
@@ -155,6 +161,7 @@ var abstract = map[string][]string{
 	"RepositoryNode":                {"Issue", "PullRequest", "Discussion", "Milestone"},
 	"UniformResourceLocatable":      {"Issue", "PullRequest", "Repository", "Milestone", "Organization", "User", "Bot", "Discussion"},
 	"IssueOrPullRequest":            {"Issue", "PullRequest"},
+	"GitObject":                     {"Blob", "Commit"},
 }
 
 // typeMatches reports whether an object of type typ meets a fragment's type
@@ -210,6 +217,31 @@ func init() {
 		"ProjectV2ItemFieldDateValue":         fieldValueFields("date"),
 		"Milestone":                           milestoneFields(),
 		"Discussion":                          discussionFields(),
+		"Blob": {
+			"oid":         val(func(f *repoFile) any { return f.oid }),
+			"text":        val(func(f *repoFile) any { return f.text }),
+			"byteSize":    val(func(f *repoFile) any { return len(f.text) }),
+			"isBinary":    val(func(f *repoFile) any { return strings.ContainsRune(f.text, 0) }),
+			"isTruncated": val(func(*repoFile) any { return false }),
+		},
+		"Ref": {
+			"name":   val(func(*gitRef) any { return defaultBranch }),
+			"prefix": val(func(*gitRef) any { return "refs/heads/" }),
+			"target": val(func(g *gitRef) any { return g.repo.head() }),
+		},
+		"Commit": {
+			"oid":           val(func(c *gitCommit) any { return c.oid }),
+			"committedDate": val(func(c *gitCommit) any { return c.committedAt }),
+			"history": fn(func(_ *executor, c *gitCommit, a args) (any, error) {
+				var list []any
+				if path := a.str("path"); path == "" {
+					list = append(list, c)
+				} else if f := c.repo.files[path]; f != nil {
+					list = append(list, &gitCommit{repo: c.repo, oid: f.commit, committedAt: f.committedAt})
+				}
+				return paginate("CommitHistoryConnection", "history", list, a)
+			}, "first", "after", "last", "before", "path", "since", "until", "author"),
+		},
 		"DiscussionCategory": {
 			"id":          val(func(c *discussionCategory) any { return c.id }),
 			"name":        val(func(c *discussionCategory) any { return c.name }),
@@ -292,6 +324,8 @@ func init() {
 		schema[t+"Edge"] = edgeFields
 	}
 	schema["SearchResultItemEdge"] = edgeFields
+	schema["CommitHistoryConnection"] = conn()
+	schema["CommitHistoryEdge"] = edgeFields
 }
 
 func nilIfEmpty(s string) any {
@@ -407,6 +441,18 @@ func repositoryFields() map[string]fieldDef {
 		"owner":                 val(func(r *repo) any { return r.org }),
 		"hasIssuesEnabled":      val(func(*repo) any { return true }),
 		"hasDiscussionsEnabled": val(func(r *repo) any { return len(r.categories) > 0 }),
+		"defaultBranchRef":      val(func(r *repo) any { return &gitRef{repo: r} }),
+		"object": fn(func(_ *executor, r *repo, a args) (any, error) {
+			rev, path, ok := strings.Cut(a.str("expression"), ":")
+			if !ok || (rev != "HEAD" && rev != defaultBranch) {
+				// Only the default branch's files are modelled.
+				return nil, nil
+			}
+			if f := r.files[path]; f != nil {
+				return f, nil
+			}
+			return nil, nil
+		}, "expression", "oid"),
 		"issue": fn(func(_ *executor, r *repo, a args) (any, error) {
 			n, _ := a.int("number")
 			if is := r.issueByNumber(int32(n)); is != nil {
@@ -710,6 +756,30 @@ func pullRequestFields() map[string]fieldDef {
 		"updatedAt":  val(func(pr *pullRequest) any { return pr.updatedAt }),
 		"repository": val(func(pr *pullRequest) any { return pr.repo }),
 		"author":     fn(func(ex *executor, pr *pullRequest, _ args) (any, error) { return ex.s.actor(pr.author, false), nil }),
+		"closingIssuesReferences": fn(func(ex *executor, pr *pullRequest, a args) (any, error) {
+			var list []*issue
+			for _, o := range ex.s.orgs {
+				for _, r := range o.repos {
+					for _, is := range r.issues {
+						if slices.Contains(is.closedBy, pr) {
+							list = append(list, is)
+						}
+					}
+				}
+			}
+			slices.SortFunc(list, func(a, b *issue) int {
+				return cmp.Or(strings.Compare(a.repo.fullName(), b.repo.fullName()), cmp.Compare(a.number, b.number))
+			})
+			var out []any
+			for _, is := range list {
+				if !ex.viewer.canSee(is.repo) {
+					out = append(out, forbidden())
+				} else {
+					out = append(out, ex.seeIssue(is))
+				}
+			}
+			return paginate("IssueConnection", "closingIssuesReferences", out, a)
+		}, "first", "after", "last", "before", "userLinkedOnly", "orderBy"),
 	}
 }
 

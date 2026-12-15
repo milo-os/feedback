@@ -67,13 +67,16 @@ type AttachmentReference struct {
 
 // GitHubLink identifies a GitHub issue, milestone or discussion.
 type GitHubLink struct {
-	// URL is the HTML URL on github.com.
+	// URL is the HTML URL on github.com. For an entry from a changelog
+	// file, it is the file at the line its Update block starts on.
 	URL string `json:"url"`
-	// Number is the issue, milestone or discussion number.
+	// Number is the issue, milestone or discussion number, or 0 for an
+	// entry from a changelog file.
 	Number int32 `json:"number"`
-	// UpdatedAt is when GitHub last changed the milestone or discussion, as
-	// of the read feedback-sync last synced from. An older read is never
-	// written over a newer one.
+	// UpdatedAt is when GitHub last changed the milestone or discussion, or
+	// when the changelog file was last committed to, as of the read
+	// feedback-sync last synced from. An older read is never written over a
+	// newer one.
 	// +optional
 	UpdatedAt *metav1.Time `json:"updatedAt,omitempty"`
 }

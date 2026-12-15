@@ -2,6 +2,7 @@ package fakegithub
 
 import (
 	"bytes"
+	"crypto/sha1"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -180,6 +181,36 @@ type ProjectItemInput struct {
 	// a number, or a string; null clears one.
 	Values   map[string]any `json:"values,omitempty"`
 	Archived *bool          `json:"archived,omitempty"`
+}
+
+// FileInput writes a file on a repository's default branch, as one commit.
+type FileInput struct {
+	Text string `json:"text"`
+}
+
+// putFile commits text to path on the repository's default branch. Each
+// commit to a file is at least a second after the last, so its commit time
+// always moves.
+func (s *Server) putFile(r *repo, path, text string) *repoFile {
+	f := r.files[path]
+	if f == nil {
+		f = &repoFile{repo: r, path: path}
+		r.files[path] = f
+	}
+	at := s.now()
+	if !at.After(f.committedAt) && !f.committedAt.IsZero() {
+		at = f.committedAt.Add(time.Second)
+	}
+	f.text, f.committedAt = text, at
+	f.oid = fmt.Sprintf("%x", sha1.Sum([]byte(fmt.Sprintf("blob %d\x00%s", len(text), text))))
+	f.commit = fmt.Sprintf("%x", sha1.Sum([]byte(path+"\x00"+at.String()+"\x00"+f.oid)))
+	r.updatedAt = at
+	return f
+}
+
+// viewFile is a file as the control API returns it.
+func viewFile(f *repoFile) map[string]any {
+	return map[string]any{"path": f.path, "text": f.text, "oid": f.oid, "commit": f.commit, "committedAt": f.committedAt}
 }
 
 // MilestoneInput creates or updates a milestone.
@@ -393,7 +424,7 @@ func (s *Server) applyRepo(in RepoInput) (*repo, error) {
 			id: cmpOr(in.ID, s.newID("R")), databaseID: s.newDatabaseID(), org: o, name: in.Name, visibility: vis,
 			createdAt: now, updatedAt: now,
 			issues: map[int32]*issue{}, pulls: map[int32]*pullRequest{}, discussions: map[int32]*discussion{},
-			moved: map[int32]*issue{}, milestones: map[int32]*milestone{},
+			moved: map[int32]*issue{}, milestones: map[int32]*milestone{}, files: map[string]*repoFile{},
 		}
 		o.repos[strings.ToLower(in.Name)] = r
 		delete(o.renamed, strings.ToLower(in.Name))

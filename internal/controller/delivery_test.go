@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -72,6 +73,72 @@ func TestDeriveStage(t *testing.T) {
 				t.Errorf("deriveStage() = %s, %q; want %s, %q", got, cause, tc.want, tc.cause)
 			}
 		})
+	}
+}
+
+// TestPartShippedFollowsWorkItems: part-shipped is announced once per work
+// item, so an entry renamed (a changelog file's heading fixed) or another
+// entry for the same work tells no one again, and a renamed entry takes
+// over its record.
+func TestPartShippedFollowsWorkItems(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	post := deliveryPost(v1.PostStateNone)
+	post.Status.Delivery = &v1.DeliveryStatus{
+		Stage: v1.DeliveryStagePickedUp, HighestNotified: v1.DeliveryStagePickedUp,
+		Work: &v1.DeliveryWork{Items: []v1.WorkItem{{Kind: "issue", Ref: "acme/dns#620"}, {Kind: "issue", Ref: "acme/dns#700"}}},
+	}
+	entry := func(name string, refs ...string) v1.ChangelogEntry {
+		return v1.ChangelogEntry{ObjectMeta: metav1.ObjectMeta{Name: name},
+			Status: v1.ChangelogEntryStatus{PublishedAt: metav1.NewTime(now.Add(-time.Hour)), IssueRefs: refs}}
+	}
+	step := func(work ...v1.ChangelogEntry) []announce {
+		t.Helper()
+		d, out := nextDelivery(post, v1.DeliveryStagePickedUp, "status in-progress", work, now)
+		post.Status.Delivery.Work.PartShipped = d.PartShipped
+		return out
+	}
+	records := func() string {
+		var out []string
+		for _, p := range post.Status.Delivery.Work.PartShipped {
+			out = append(out, p.Changelog+"="+strings.Join(p.Items, ","))
+		}
+		return strings.Join(out, " ")
+	}
+
+	typo := "acme.docs.2026-12-11-record-sets-folow-a-move"
+	fixed := "acme.docs.2026-12-11-record-sets-follow-a-move"
+	if out := step(entry(typo, "acme/dns#620", "acme/other#1")); len(out) != 1 || out[0].changelog != typo {
+		t.Fatalf("first entry announced %v", out)
+	}
+	// The heading's typo is fixed: the entry is renamed. No second notice,
+	// and the record names the entry that exists.
+	if out := step(entry(fixed, "acme/dns#620")); len(out) != 0 {
+		t.Errorf("renamed entry announced again: %v", out)
+	}
+	if got := records(); got != fixed+"=acme/dns#620" {
+		t.Errorf("records = %s", got)
+	}
+	// Another entry for the same work, next to it: nothing announced, and
+	// the record stays with the first.
+	if out := step(entry(fixed, "acme/dns#620"), entry("acme.datum.310", "acme/dns#620")); len(out) != 0 {
+		t.Errorf("a second entry for shipped work announced %v", out)
+	}
+	// An entry that ships more of the work is announced.
+	if out := step(entry(fixed, "acme/dns#620"), entry("acme.datum.311", "ACME/DNS#620", "acme/dns#700")); len(out) != 1 || out[0].changelog != "acme.datum.311" {
+		t.Errorf("new work announced %v", out)
+	}
+	if got := records(); got != fixed+"=acme/dns#620 acme.datum.311=acme/dns#620,acme/dns#700" {
+		t.Errorf("records = %s", got)
+	}
+
+	// A record from before items were kept gets them when its entry is
+	// seen, so it is recognised if renamed later.
+	post.Status.Delivery.Work.PartShipped = []v1.PartShipped{{Changelog: "acme.datum.1", At: metav1.NewTime(now)}}
+	if out := step(entry("acme.datum.1", "acme/dns#620")); len(out) != 0 {
+		t.Errorf("a known entry announced %v", out)
+	}
+	if got := records(); got != "acme.datum.1=acme/dns#620" {
+		t.Errorf("records = %s", got)
 	}
 }
 

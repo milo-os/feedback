@@ -68,7 +68,7 @@ decided on a `SubmissionReview`.
 
 - **`post-delivery` reconciler.** It works out each post's `status.delivery.stage`, the highest whose condition holds: `closed` when the issue was closed as not planned; `released` when its status is `shipped`, a `Release` it is on has shipped, or a `ChangelogEntry` links it; `picked-up` when its status is `in-progress` or a work item is in progress (a sub-issue in progress or shipped, or with an open closing pull request, or an open or merged pull request closing the post); `planned` for `planning` and `on-deck`; otherwise `requested`. Work items come from feedback-sync (`feedback-sync-work`), and are public only. Releases and changelog entries are found through cache indexes on `status.posts` and `status.issueRefs`, and posts through one on their work item refs, so a release shipping or an entry being published re-derives the posts it links.
 - **History and the label.** Each stage change is added to `history` with what caused it (at most 50 kept), and the `feedback.miloapis.com/stage` label follows the stage. Both, `highestNotified` and `work.partShipped` are applied as `feedback-operator-delivery`; the status apply carries the resourceVersion the stage was worked out from, and the label apply the post's UID, so neither lands on a newer or recreated post. RBAC can't narrow the operator's `patch` on posts to that label, so a `ValidatingAdmissionPolicy` (`config/milo/rbac/feedback-operator-posts.yaml`) refuses any change it makes to a post's spec or other labels.
-- **Announcing.** When the stage passes `highestNotified`, it moves up, and `picked-up` or `released` is added to the `FeedbackDigest` of every follower (`planned` never is). A stage going backwards shows in `history` and is announced only when it passes `highestNotified` again. `closed` is announced once, even from `released`, and nothing is announced after it. A changelog entry linking a work item but not the post is recorded in `work.partShipped` once, and announced as `part-shipped` unless the post is released or closed. A post's first stage and part-shipped entries are recorded without being announced, so the posts that existed before delivery tracking don't tell their followers about the past; that first look at an open post waits until feedback-sync has marked its work `synced`, so work it already had isn't announced when it arrives. Nothing is announced while a post is hidden, since followers can't open it, but its stage and `highestNotified` still move. A part-shipped line never replaces a stage line for the same post waiting in a digest. Followers are told before `highestNotified` moves; a digest holds one line per post, so telling them twice after a failure is harmless. Users with `digestEmails: false` in their `FeedbackProfile` are skipped. Merged posts are left alone: their follows moved to the post they were merged into.
+- **Announcing.** When the stage passes `highestNotified`, it moves up, and `picked-up` or `released` is added to the `FeedbackDigest` of every follower (`planned` never is). A stage going backwards shows in `history` and is announced only when it passes `highestNotified` again. `closed` is announced once, even from `released`, and nothing is announced after it. A changelog entry linking a work item but not the post is recorded in `work.partShipped` with the work items it links, and announced as `part-shipped` unless the post is released or closed, or every one of those items was announced before. So a renamed entry (a changelog file's heading fixed) or a second entry for the same work tells no one again, and a renamed entry takes over the record of its old name. A post's first stage and part-shipped entries are recorded without being announced, so the posts that existed before delivery tracking don't tell their followers about the past; that first look at an open post waits until feedback-sync has marked its work `synced`, so work it already had isn't announced when it arrives. Nothing is announced while a post is hidden, since followers can't open it, but its stage and `highestNotified` still move. A part-shipped line never replaces a stage line for the same post waiting in a digest. Followers are told before `highestNotified` moves; a digest holds one line per post, so telling them twice after a failure is harmless. Users with `digestEmails: false` in their `FeedbackProfile` are skipped. Merged posts are left alone: their follows moved to the post they were merged into.
 
 ## Submissions
 
@@ -221,6 +221,25 @@ one per org: a sweep treats every post of its org as its own.
   text. `posts` are those of them that have posts. The `repository` of
   `milestones` and `changelog` must make a valid object name, so the org's
   `.github` repository can't be used.
+- **Changelog file.** `changelog.file` names a Mintlify changelog page
+  (`repository`, `path`, and optionally `siteURL`), read from the default
+  branch of a public repository in the source's org. A source can have a
+  discussion category, a file or both. Each `<Update>` block becomes a
+  `ChangelogEntry` named `<org>.<repo>.<YYYY-MM-DD>-<heading slug>`: the
+  first heading is its title (or the `description` if it has none), the
+  `label` its `publishedAt` (`December 11, 2026`), and its Markdown,
+  rendered and sanitised, its body. Links to the docs site's own pages
+  (`/domain-dns/dns`) are made absolute against `siteURL`. `categories` come
+  from the `description` and `tags` through `categoryMapping`. Issue links
+  are kept as for discussions; a pull request link adds the issues the pull
+  request closes, so `Details: [Fix](https://github.com/org/repo/pull/7)`
+  links the post of the issue #7 fixes, or marks it part-shipped. An Update
+  that links one of the changelog category's discussions is that
+  discussion's entry and isn't synced again. `github` links the file at the
+  block's line, with the file's last commit as `updatedAt`. A block without
+  a date in its label or a title is skipped and logged. Renaming a block's
+  heading or date renames its entry; followers aren't told about its work
+  again, since part-shipped notices follow work items, not entry names.
 - **Releases and entries are written as posts are.** Each object's sync
   holds its lock. Only a direct read of a milestone or discussion creates
   one; a listing updates objects that exist, and has a new item read again.
@@ -241,7 +260,12 @@ one per org: a sweep treats every post of its org as its own.
   Releases are updated from the listing; a discussion is read when its
   entry is missing, older, or has another 👍 count, and every one is read
   on a full sweep, so posts created since are linked. Each release or entry
-  the listing didn't return is read on its own before it is deleted. Their
+  the listing didn't return is read on its own before it is deleted. The
+  changelog file is read every sweep too: its entries are written again
+  only when the file has a newer commit or the sweep is full, from one read
+  of the issues all its linked pull requests close, and those whose block
+  is gone are deleted. A file that is gone or no longer public, or no longer
+  named, deletes its entries; one that can't be read keeps them. Their
   failures count as failed items of the search sweep. A rate limit stops
   them, but the search sweep, whose posts are done, is still recorded
   before the source waits for GitHub's retry time. They aren't added to `status.sweeps.retry` and don't hold back
@@ -572,7 +596,7 @@ context.
 | `merge-chain` | votes moved along merge chains; a hidden target keeps them, with a condition and no hot loop |
 | `submissions` | review created, reviewer recorded, Rejected carried out, Approved through write-back to a post |
 | `github-sync` | issue to post through webhook, JetStream and sync; edits; project Status to state and stage; 👍 through the sweep; hiding label, private repository (through webhook and sweep) and repository made private |
-| `github-delivery` | sub-issue work to picked-up; milestone to release, shipped to released; changelog discussion to entry |
+| `github-delivery` | sub-issue work to picked-up; milestone to release, shipped to released; changelog discussion to entry; changelog file Update to entry, through the pull request it links |
 | `write-back` | approval to exactly one issue with only the public text, its post linked, the vote on the project; a lost createIssue answer retried without a second issue (sync logs that it found it) |
 | `rate-limit` | 429 after the submission limit (`--submission-window=30s` here) |
 | `attachments` | upload, attach, copy, download and delete through `feedback-uploads` and MinIO, called from inside the cluster |

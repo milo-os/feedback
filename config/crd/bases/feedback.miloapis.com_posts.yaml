@@ -289,8 +289,20 @@ spec:
                               format: date-time
                               type: string
                             changelog:
-                              description: Changelog is the ChangelogEntry name.
+                              description: |-
+                                Changelog is the ChangelogEntry name. When an entry is renamed, as an
+                                Update of a changelog file is when its heading changes, the record
+                                moves to the new name.
                               type: string
+                            items:
+                              description: |-
+                                Items are the refs of the post's work items the entry linked, as
+                                WorkItem.Ref. An entry is announced only when it links one no record
+                                has.
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: set
                           required:
                           - at
                           - changelog

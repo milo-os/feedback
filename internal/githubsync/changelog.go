@@ -36,7 +36,7 @@ func init() {
 // sync.
 func (s *Syncer) SyncChangelogEntry(ctx context.Context, src *v1.FeedbackSource, number int32) (Result, error) {
 	cl := src.Spec.GitHub.Changelog
-	if cl == nil {
+	if cl == nil || cl.Repository == "" {
 		return Skipped, nil
 	}
 	defer s.lock(changelogKind.lock + v1.ChangelogEntryName(src.Spec.GitHub.Org, cl.Repository, number))()
@@ -238,7 +238,15 @@ func issueRef(href string) (github.IssueRef, bool) {
 // GitHub links references to their issues too; nothing about private work
 // is stored. A repository GitHub didn't return isn't public.
 func (s *Syncer) publicIssueRefs(ctx context.Context, src *v1.FeedbackSource, bodyHTML string) ([]github.IssueRef, error) {
-	refs := IssueRefs(bodyHTML)
+	return s.publicIssues(ctx, src, IssueRefs(bodyHTML))
+}
+
+// publicIssues are the issues of refs in public repositories, sorted and
+// once each, as for publicIssueRefs.
+func (s *Syncer) publicIssues(ctx context.Context, src *v1.FeedbackSource, refs []github.IssueRef) ([]github.IssueRef, error) {
+	refs = slices.Clone(refs)
+	slices.SortFunc(refs, func(a, b github.IssueRef) int { return strings.Compare(issueRefName(a), issueRefName(b)) })
+	refs = slices.CompactFunc(refs, func(a, b github.IssueRef) bool { return issueRefName(a) == issueRefName(b) })
 	if len(refs) == 0 {
 		return nil, nil
 	}
@@ -299,7 +307,7 @@ func (r *SourceReconciler) SweepChangelog(ctx context.Context, src *v1.FeedbackS
 	}
 
 	var listed []github.DiscussionSummary
-	if cl := gh.Changelog; cl != nil {
+	if cl := gh.Changelog; cl != nil && cl.Repository != "" {
 		cat, err := s.GitHub.DiscussionCategory(ctx, gh.InstallationID, gh.Org, cl.Repository, cl.DiscussionCategory)
 		switch {
 		case errors.Is(err, github.ErrNotFound):
@@ -313,6 +321,10 @@ func (r *SourceReconciler) SweepChangelog(ctx context.Context, src *v1.FeedbackS
 
 	var itemErrs []error
 	kept, seen := 0, map[string]bool{}
+	// discussions are the entries of discussions that exist after the
+	// sweep, which Updates of the changelog file can link.
+	discussions := map[string]bool{}
+	isKept := func(res Result) bool { return res == Created || res == Updated || res == Unchanged }
 	tally := func(res Result, err error) error {
 		if _, ok := errors.AsType[*github.RateLimitError](err); ok {
 			count("failed")
@@ -324,7 +336,7 @@ func (r *SourceReconciler) SweepChangelog(ctx context.Context, src *v1.FeedbackS
 			return nil
 		}
 		count(res)
-		if res == Created || res == Updated || res == Unchanged {
+		if isKept(res) {
 			kept++
 		}
 		return nil
@@ -335,9 +347,14 @@ func (r *SourceReconciler) SweepChangelog(ctx context.Context, src *v1.FeedbackS
 		if e := byName[name]; !full && e != nil && e.DeletionTimestamp == nil && upToDate(e, d) {
 			count(Unchanged)
 			kept++
+			discussions[name] = true
 			continue
 		}
-		if err := tally(s.SyncChangelogEntry(ctx, src, d.Number)); err != nil {
+		res, err := s.SyncChangelogEntry(ctx, src, d.Number)
+		if err == nil && isKept(res) {
+			discussions[name] = true
+		}
+		if err := tally(res, err); err != nil {
 			return kept, err
 		}
 	}
@@ -351,14 +368,20 @@ func (r *SourceReconciler) SweepChangelog(ctx context.Context, src *v1.FeedbackS
 		}
 		var res Result
 		var err error
-		if gh.Changelog == nil || !strings.EqualFold(repo, gh.Changelog.Repository) {
+		if gh.Changelog == nil || gh.Changelog.Repository == "" || !strings.EqualFold(repo, gh.Changelog.Repository) {
 			res, err = s.removeChangelogEntry(ctx, e.Name, "the source no longer syncs a changelog from its repository")
 		} else {
 			res, err = s.SyncChangelogEntry(ctx, src, number)
 		}
+		if err == nil && isKept(res) {
+			discussions[e.Name] = true
+		}
 		if err := tally(res, err); err != nil {
 			return kept, err
 		}
+	}
+	if err := r.sweepChangelogFile(ctx, src, owned, discussions, full, tally); err != nil {
+		return kept, err
 	}
 	if len(itemErrs) > 0 {
 		return kept, &ItemsFailedError{Err: fmt.Errorf("changelog entries: %w", errors.Join(itemErrs...))}

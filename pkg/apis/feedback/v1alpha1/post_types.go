@@ -328,9 +328,17 @@ type PullRequestRef struct {
 // PartShipped records a changelog entry that linked a work item before the
 // post itself was released.
 type PartShipped struct {
-	// Changelog is the ChangelogEntry name.
+	// Changelog is the ChangelogEntry name. When an entry is renamed, as an
+	// Update of a changelog file is when its heading changes, the record
+	// moves to the new name.
 	Changelog string      `json:"changelog"`
 	At        metav1.Time `json:"at"`
+	// Items are the refs of the post's work items the entry linked, as
+	// WorkItem.Ref. An entry is announced only when it links one no record
+	// has.
+	// +optional
+	// +listType=set
+	Items []string `json:"items,omitempty"`
 }
 
 // +kubebuilder:object:root=true

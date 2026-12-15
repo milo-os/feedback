@@ -3,6 +3,7 @@ package v1alpha1
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -18,6 +19,36 @@ func ReleaseName(org, repository string, number int32) string {
 // discussion: "<org>.<repository>.<number>", lower-cased.
 func ChangelogEntryName(org, repository string, number int32) string {
 	return fmt.Sprintf("%s.%s.%d", strings.ToLower(org), strings.ToLower(repository), number)
+}
+
+// ChangelogFileEntryName is the name of the ChangelogEntry for an Update
+// block of a changelog file: "<org>.<repository>.<date>-<slug>", lower-cased,
+// where date is the entry's publish date as YYYY-MM-DD and slug is its
+// title's letters and digits joined by hyphens, cut so the name fits in 253
+// characters. It never ends in a number on its own, so it can't be taken for
+// a discussion's entry.
+func ChangelogFileEntryName(org, repository string, published time.Time, title string) string {
+	var b strings.Builder
+	dash := false
+	for _, r := range strings.ToLower(title) {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
+			b.WriteRune(r)
+			dash = false
+		case !dash && b.Len() > 0:
+			b.WriteByte('-')
+			dash = true
+		}
+	}
+	prefix := fmt.Sprintf("%s.%s.%s", strings.ToLower(org), strings.ToLower(repository), published.UTC().Format("2006-01-02"))
+	slug := strings.Trim(b.String(), "-")
+	if max := 253 - len(prefix) - 1; len(slug) > max {
+		slug = strings.TrimRight(slug[:max], "-")
+	}
+	if slug == "" {
+		slug = "entry"
+	}
+	return prefix + "-" + slug
 }
 
 // +kubebuilder:object:root=true
@@ -84,7 +115,8 @@ type ReleaseList struct {
 // +kubebuilder:printcolumn:name="Published",type=date,JSONPath=`.status.publishedAt`
 
 // ChangelogEntry maps to a discussion in the FeedbackSource's changelog
-// category. Only feedback-sync writes entries; everyone can read them.
+// category, or an Update block of its changelog file. Only feedback-sync
+// writes entries; everyone can read them.
 type ChangelogEntry struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
@@ -92,15 +124,17 @@ type ChangelogEntry struct {
 	Status ChangelogEntryStatus `json:"status,omitempty"`
 }
 
-// ChangelogEntryStatus is synced from the discussion.
+// ChangelogEntryStatus is synced from the discussion or Update block.
 type ChangelogEntryStatus struct {
 	Title       string      `json:"title"`
 	PublishedAt metav1.Time `json:"publishedAt"`
-	// Categories are mapped from discussion labels.
+	// Categories are mapped from discussion labels, or from an Update
+	// block's description and tags.
 	// +optional
 	// +listType=set
 	Categories []string `json:"categories,omitempty"`
-	// BodyHTML is the discussion body, sanitised like post bodies.
+	// BodyHTML is the discussion body, or the Update block's Markdown
+	// rendered, sanitised like post bodies.
 	// +optional
 	BodyHTML string `json:"bodyHTML,omitempty"`
 	// Posts are the names of posts referenced in the body.

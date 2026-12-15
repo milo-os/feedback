@@ -83,6 +83,13 @@ type GitHub interface {
 	// pull requests that close it, through the installation. It returns
 	// github.ErrNotFound as Issue does.
 	Work(ctx context.Context, installationID int64, owner, repo string, number int32, statusField string, subIssues bool) (*github.Work, error)
+	// File reads a text file from a repository's default branch through
+	// the installation. It returns github.ErrNotFound when the file or its
+	// repository is gone or can't be seen.
+	File(ctx context.Context, installationID int64, owner, repo, path string) (*github.File, error)
+	// ClosingIssues reads the issues each pull request closes through the
+	// installation, in the order of refs.
+	ClosingIssues(ctx context.Context, installationID int64, refs []github.PullRequestRef) ([][]github.IssueRef, error)
 }
 
 // App adapts a github.App to GitHub.
@@ -150,6 +157,19 @@ func (a App) Repositories(ctx context.Context, installationID int64, refs []gith
 // Work implements GitHub.
 func (a App) Work(ctx context.Context, installationID int64, owner, repo string, number int32, statusField string, subIssues bool) (*github.Work, error) {
 	return a.Client(installationID).Work(ctx, owner, repo, number, statusField, subIssues)
+}
+
+// File implements GitHub.
+func (a App) File(ctx context.Context, installationID int64, owner, repo, path string) (*github.File, error) {
+	return a.Client(installationID).File(ctx, owner, repo, path)
+}
+
+// ClosingIssues implements GitHub.
+func (a App) ClosingIssues(ctx context.Context, installationID int64, refs []github.PullRequestRef) ([][]github.IssueRef, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	return a.Client(installationID).ClosingIssues(ctx, refs)
 }
 
 // RateLimit implements GitHub.
