@@ -529,13 +529,11 @@ func (s *Syncer) syncChangelogFileEntry(ctx context.Context, src *v1.FeedbackSou
 	for _, p := range w.pull {
 		refs = append(refs, closes[strings.ToLower(fmt.Sprintf("%s/%s#%d", p.Org, p.Repo, p.Number))]...)
 	}
-	refs, err := s.publicIssues(ctx, src, refs)
+	refs, public, err := s.publicIssues(ctx, src, refs)
 	if err != nil {
 		return "", err
 	}
-	body := UnlinkIssues(w.html, func(ref github.IssueRef) bool {
-		return !slices.ContainsFunc(refs, func(r github.IssueRef) bool { return issueRefName(r) == issueRefName(ref) })
-	})
+	body := UnlinkIssues(w.html, func(ref github.IssueRef) bool { return !public(ref) })
 	var posts, refNames []string
 	for _, ref := range refs {
 		post := v1.PostName(ref.Org, ref.Repo, ref.Number)

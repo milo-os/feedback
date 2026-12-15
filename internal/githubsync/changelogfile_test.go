@@ -140,6 +140,41 @@ func TestChangelogFileEntryName(t *testing.T) {
 	}
 }
 
+// TestChangelogLinksToRenamedRepository: an entry that links an issue by its
+// repository's old name links the post and work item it has now, and once
+// when it links both names. The link itself still works, so it stays.
+func TestChangelogLinksToRenamedRepository(t *testing.T) {
+	ctx := context.Background()
+	c := milo(t)
+	gh := newFakeGitHub()
+	src := mirrorSource(t, c)
+	org := src.Spec.GitHub.Org
+	gh.repoMoves = map[string]github.RepositoryRef{repoKey(org, "dns-operator"): {Org: org, Repo: "dns"}}
+	gh.repoVisibility[repoKey(org, "dns")] = "public"
+	createPost(t, c, v1.PostName(org, "dns", 414))
+	old, now := "https://github.com/"+org+"/dns-operator/issues/414", "https://github.com/"+org+"/dns/issues/414"
+
+	d := testDiscussion(src, 1)
+	d.BodyHTML = `<p><a href="` + old + `">old</a> <a href="` + now + `">new</a></p>`
+	gh.putDiscussion(d)
+	src.Spec.GitHub.Changelog.File = &v1.ChangelogFile{Repository: "docs", Path: "changelog.mdx"}
+	gh.files[strings.ToLower(org+"/docs/changelog.mdx")] = &github.File{Org: org, Repo: "docs", Path: "changelog.mdx", Visibility: "public", Branch: "main", CommittedAt: mirrorTime,
+		Text: "<Update label=\"November 10, 2026\">\n  ## Private DNS\n\n  Details: [old](" + old + ")\n</Update>\n"}
+	r := &SourceReconciler{Client: c, Syncer: newSyncer(c, gh)}
+	if _, err := r.SweepChangelog(ctx, src, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{v1.ChangelogEntryName(org, "datum", 1), v1.ChangelogFileEntryName(org, "docs", time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC), "Private DNS")} {
+		st := getEntry(t, c, name).Status
+		if !slices.Equal(st.Posts, []string{v1.PostName(org, "dns", 414)}) || !slices.Equal(st.IssueRefs, []string{strings.ToLower(org) + "/dns#414"}) {
+			t.Errorf("%s: posts %v, refs %v", name, st.Posts, st.IssueRefs)
+		}
+		if !strings.Contains(st.BodyHTML, old) {
+			t.Errorf("%s: the link by the old name was dropped: %s", name, st.BodyHTML)
+		}
+	}
+}
+
 func TestChangelogFileSweep(t *testing.T) {
 	ctx := context.Background()
 	c := milo(t)
