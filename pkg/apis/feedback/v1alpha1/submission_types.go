@@ -165,6 +165,7 @@ type SubmissionReview struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.decision) || self.decision != 'Approved' || (has(self.publicTitle) && has(self.publicBody))",message="Approved needs publicTitle and publicBody"
 // +kubebuilder:validation:XValidation:rule="!has(self.decision) || self.decision != 'Merged' || has(self.mergedInto)",message="Merged needs mergedInto"
 // +kubebuilder:validation:XValidation:rule="!has(self.decision) || self.decision != 'Rejected' || has(self.reason)",message="Rejected needs a reason for the submitter"
+// +kubebuilder:validation:XValidation:rule="!has(self.repository) || !has(self.decision) || self.decision == 'Approved'",message="repository is only for Approved"
 type SubmissionReviewSpec struct {
 	// +optional
 	Decision ReviewDecision `json:"decision,omitempty"`
@@ -176,6 +177,13 @@ type SubmissionReviewSpec struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=20000
 	PublicBody string `json:"publicBody,omitempty"`
+	// Repository is where the issue is created on approval, as
+	// "<org>/<repo>": one in the status.writeBackRepositories of the org's
+	// FeedbackSource. Empty uses feedback-sync's default.
+	// +optional
+	// +kubebuilder:validation:MaxLength=140
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$`
+	Repository string `json:"repository,omitempty"`
 	// MergedInto is the post name when the decision is Merged.
 	// +optional
 	// +kubebuilder:validation:MaxLength=200

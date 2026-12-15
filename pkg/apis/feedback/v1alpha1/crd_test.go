@@ -149,6 +149,15 @@ func TestCRDs(t *testing.T) {
 		}
 		r.Spec.Decision = v1.ReviewDecisionApproved
 		expectInvalid(t, c.Update(ctx, r), "Approved needs publicTitle and publicBody")
+		r.Spec.PublicTitle, r.Spec.PublicBody = "t", "b"
+		for _, bad := range []string{"enhancements", "a/b/c", "datum-cloud/", "https://github.com/a/b"} {
+			r.Spec.Repository = bad
+			expectInvalid(t, c.Update(ctx, r), "spec.repository")
+		}
+		r.Spec.PublicTitle, r.Spec.PublicBody, r.Spec.Repository = "", "", "datum-cloud/dns"
+		r.Spec.Decision, r.Spec.Reason = v1.ReviewDecisionRejected, "Out of scope"
+		expectInvalid(t, c.Update(ctx, r), "repository is only for Approved")
+		r.Spec.Repository, r.Spec.Reason = "", ""
 		r.Spec.Decision = v1.ReviewDecisionRejected
 		expectInvalid(t, c.Update(ctx, r), "Rejected needs a reason")
 		r.Spec.Reason = "Out of scope"

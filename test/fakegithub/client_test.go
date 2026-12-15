@@ -417,6 +417,34 @@ func TestRepositories(t *testing.T) {
 	}
 }
 
+func TestIssueRepositories(t *testing.T) {
+	e := newEnv(t, fakegithub.Options{})
+	ctx := context.Background()
+	// Private, internal and archived repositories are left out, and pages
+	// are followed.
+	call(t, e, "PUT", "/_fake/repos/datum-cloud/old", `{"archived": true}`, nil)
+	for i := range 101 {
+		call(t, e, "PUT", fmt.Sprintf("/_fake/repos/datum-cloud/many-%03d", i), `{}`, nil)
+	}
+	got, err := e.dc.IssueRepositories(ctx, "datum-cloud")
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]bool{}
+	for _, r := range got {
+		names[r.Name] = true
+		if !slices.Equal(r.IssueTypes, []string{"Bug", "Feature", "Enhancement"}) {
+			t.Errorf("%s has issue types %v", r.Name, r.IssueTypes)
+		}
+	}
+	if len(got) != 104 || !names["enhancements"] || !names["compute"] || !names["changelog"] || !names["many-100"] {
+		t.Errorf("IssueRepositories() = %d: %v", len(got), names)
+	}
+	if _, err := e.dc.IssueRepositories(ctx, "nobody"); !errors.Is(err, github.ErrNotFound) {
+		t.Errorf("IssueRepositories(missing org) = %v, want ErrNotFound", err)
+	}
+}
+
 func TestThumbsUp(t *testing.T) {
 	e := newEnv(t, fakegithub.Options{})
 	ctx := context.Background()

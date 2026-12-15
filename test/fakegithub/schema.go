@@ -319,7 +319,7 @@ func init() {
 		},
 	}
 	for _, t := range []string{"Issue", "Label", "ProjectV2Item", "PullRequest", "Reaction", "Milestone", "Discussion",
-		"DiscussionCategory", "IssueType", "ProjectV2FieldConfiguration"} {
+		"DiscussionCategory", "IssueType", "ProjectV2FieldConfiguration", "Repository"} {
 		schema[t+"Connection"] = conn()
 		schema[t+"Edge"] = edgeFields
 	}
@@ -621,6 +621,20 @@ func orgFields() map[string]fieldDef {
 			}
 			return r, nil
 		}, "name", "followRenames"),
+		"repositories": fn(func(ex *executor, o *org, a args) (any, error) {
+			var list []*repo
+			for _, r := range o.repos {
+				if !ex.viewer.canSee(r) || a.str("privacy") == "PUBLIC" && !r.public() || a.str("privacy") == "PRIVATE" && r.public() {
+					continue
+				}
+				if want, ok := a["isArchived"].(bool); ok && r.archived != want {
+					continue
+				}
+				list = append(list, r)
+			}
+			slices.SortFunc(list, func(a, b *repo) int { return strings.Compare(strings.ToLower(a.name), strings.ToLower(b.name)) })
+			return paginate("RepositoryConnection", "repositories", toAny(list), a)
+		}, "first", "after", "last", "before", "privacy", "isArchived", "orderBy"),
 		"issueTypes": fn(func(_ *executor, o *org, a args) (any, error) {
 			return paginate("IssueTypeConnection", "issueTypes", toAny(o.issueTypes), a)
 		}, "first", "after", "last", "before"),

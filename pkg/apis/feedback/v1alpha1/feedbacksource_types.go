@@ -74,6 +74,22 @@ type GitHubSource struct {
 	// entries.
 	// +optional
 	Changelog *ChangelogSource `json:"changelog,omitempty"`
+
+	// WriteBack lets staff create approved submissions' issues in the org's
+	// repositories (SubmissionReview.spec.repository). Without it, none can
+	// be chosen.
+	// +optional
+	WriteBack *WriteBackSource `json:"writeBack,omitempty"`
+}
+
+// WriteBackSource selects the repositories staff can choose for an approved
+// submission's issue.
+type WriteBackSource struct {
+	// Repositories narrows the repositories that can be chosen. Only ones
+	// the source syncs ever can, since the issue must become a post; with
+	// no patterns, all of those.
+	// +optional
+	Repositories RepositorySelector `json:"repositories,omitempty"`
 }
 
 // RepositorySelector includes and excludes repositories by name or glob
@@ -216,6 +232,15 @@ type FeedbackSourceStatus struct {
 	// when each kind is next due.
 	// +optional
 	Sweeps *SweepStatus `json:"sweeps,omitempty"`
+
+	// WriteBackRepositories are the names of the org's repositories an
+	// approved submission's issue can be created in, sorted: those
+	// spec.github.writeBack selects that are public, aren't archived, have
+	// issues turned on and have the issue type write-back uses. Every search
+	// sweep lists them again. Clients offer these to staff.
+	// +optional
+	// +listType=set
+	WriteBackRepositories []string `json:"writeBackRepositories,omitempty"`
 }
 
 // SweepStatus records the sweeps feedback-sync runs over a source.

@@ -140,8 +140,11 @@ type fakeGitHub struct {
 	fileReads int
 	// closing are the issues each pull request closes, by key, and
 	// closingReads the refs ClosingIssues was asked for, per call.
-	closing      map[string][]github.IssueRef
-	closingReads [][]github.PullRequestRef
+	closing map[string][]github.IssueRef
+	// issueRepos are what IssueRepositories returns.
+	issueRepos    []github.IssueRepository
+	issueReposErr error
+	closingReads  [][]github.PullRequestRef
 	// repoMoves are repositories GitHub answers for from another name, as
 	// when one was renamed, keyed "org/repo" in lower case.
 	repoMoves map[string]github.RepositoryRef
@@ -347,6 +350,12 @@ func (f *fakeGitHub) IssueSummaries(_ context.Context, installationID int64, ref
 
 // Repositories answers for a repository the fake has an issue in, with the
 // visibility of its issues, or from where repoMoves says it went.
+func (f *fakeGitHub) IssueRepositories(context.Context, int64, string) ([]github.IssueRepository, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.issueRepos), f.issueReposErr
+}
+
 func (f *fakeGitHub) Repositories(_ context.Context, installationID int64, refs []github.RepositoryRef) ([]*github.Repository, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
