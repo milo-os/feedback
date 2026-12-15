@@ -218,7 +218,8 @@ one per org: a sweep treats every post of its org as its own.
   and leaves pull requests, discussions and references in code alone. Only
   issues in public repositories are kept, since the app can see private
   ones, and links to the others are unwrapped in the body, leaving their
-  text. `posts` are those of them that have posts. The `repository` of
+  text. A link by a repository's old name counts as one to the repository
+  it was renamed to. `posts` are those of them that have posts. The `repository` of
   `milestones` and `changelog` must make a valid object name, so the org's
   `.github` repository can't be used.
 - **Changelog file.** `changelog.file` names a Mintlify changelog page

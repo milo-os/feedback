@@ -80,15 +80,13 @@ func (s *Syncer) desiredChangelogEntry(ctx context.Context, src *v1.FeedbackSour
 		w.why = fmt.Sprintf("the discussion is in the %q category, not %q", d.CategoryName, cl.DiscussionCategory)
 		return w, nil
 	}
-	refs, err := s.publicIssueRefs(ctx, src, d.BodyHTML)
+	refs, public, err := s.publicIssues(ctx, src, IssueRefs(d.BodyHTML))
 	if err != nil {
 		return w, err
 	}
 	// Links to issues that aren't public are unwrapped, so the body says
 	// no more about them than issueRefs does: only the text GitHub wrote.
-	body := UnlinkIssues(d.BodyHTML, func(ref github.IssueRef) bool {
-		return !slices.ContainsFunc(refs, func(r github.IssueRef) bool { return issueRefName(r) == issueRefName(ref) })
-	})
+	body := UnlinkIssues(d.BodyHTML, func(ref github.IssueRef) bool { return !public(ref) })
 	var posts []string
 	for _, ref := range refs {
 		post := v1.PostName(ref.Org, ref.Repo, ref.Number)
@@ -233,22 +231,19 @@ func issueRef(href string) (github.IssueRef, bool) {
 	return github.IssueRef{Org: m[1], Repo: m[2], Number: int32(n)}, true
 }
 
-// publicIssueRefs are the IssueRefs of a body in public repositories only.
+// publicIssues are the issues of refs in public repositories only, sorted
+// and once each, named by the repository GitHub answers for: a link made
+// before a repository was renamed still names the post or work item it
+// means. public reports whether an issue, as linked, is one of them.
 // The app can see private repositories its installations include, and
 // GitHub links references to their issues too; nothing about private work
 // is stored. A repository GitHub didn't return isn't public.
-func (s *Syncer) publicIssueRefs(ctx context.Context, src *v1.FeedbackSource, bodyHTML string) ([]github.IssueRef, error) {
-	return s.publicIssues(ctx, src, IssueRefs(bodyHTML))
-}
-
-// publicIssues are the issues of refs in public repositories, sorted and
-// once each, as for publicIssueRefs.
-func (s *Syncer) publicIssues(ctx context.Context, src *v1.FeedbackSource, refs []github.IssueRef) ([]github.IssueRef, error) {
-	refs = slices.Clone(refs)
-	slices.SortFunc(refs, func(a, b github.IssueRef) int { return strings.Compare(issueRefName(a), issueRefName(b)) })
-	refs = slices.CompactFunc(refs, func(a, b github.IssueRef) bool { return issueRefName(a) == issueRefName(b) })
+func (s *Syncer) publicIssues(ctx context.Context, src *v1.FeedbackSource, refs []github.IssueRef) (issues []github.IssueRef, public func(github.IssueRef) bool, err error) {
+	// now is each public repository's current name, by the name linked.
+	now := map[string]github.RepositoryRef{}
+	public = func(r github.IssueRef) bool { _, ok := now[strings.ToLower(r.Org+"/"+r.Repo)]; return ok }
 	if len(refs) == 0 {
-		return nil, nil
+		return nil, public, nil
 	}
 	var repos []github.RepositoryRef
 	have := map[string]bool{}
@@ -261,17 +256,21 @@ func (s *Syncer) publicIssues(ctx context.Context, src *v1.FeedbackSource, refs 
 	}
 	got, err := s.GitHub.Repositories(ctx, src.Spec.GitHub.InstallationID, repos)
 	if err != nil {
-		return nil, fmt.Errorf("reading the visibility of referenced repositories: %w", err)
+		return nil, nil, fmt.Errorf("reading the visibility of referenced repositories: %w", err)
 	}
-	public := map[string]bool{}
 	for i, r := range repos {
 		if i < len(got) && got[i] != nil && got[i].Visibility == "public" {
-			public[strings.ToLower(r.Org+"/"+r.Repo)] = true
+			now[strings.ToLower(r.Org+"/"+r.Repo)] = got[i].Ref
 		}
 	}
-	return slices.DeleteFunc(refs, func(r github.IssueRef) bool {
-		return !public[strings.ToLower(r.Org+"/"+r.Repo)]
-	}), nil
+	for _, r := range refs {
+		if to, ok := now[strings.ToLower(r.Org+"/"+r.Repo)]; ok {
+			issues = append(issues, github.IssueRef{Org: to.Org, Repo: to.Repo, Number: r.Number})
+		}
+	}
+	slices.SortFunc(issues, func(a, b github.IssueRef) int { return strings.Compare(issueRefName(a), issueRefName(b)) })
+	issues = slices.CompactFunc(issues, func(a, b github.IssueRef) bool { return issueRefName(a) == issueRefName(b) })
+	return issues, public, nil
 }
 
 // SweepChangelog syncs the source's changelog entries. It lists the
