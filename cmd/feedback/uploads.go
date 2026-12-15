@@ -30,6 +30,7 @@ type uploadsOptions struct {
 	maxSize          int
 	perMinute        float64
 	burst            int
+	dailyBytes       int64
 	maxUploads       int
 	maxDownloads     int
 	maxUserUploads   int
@@ -55,6 +56,7 @@ func newUploadsCommand() *cobra.Command {
 	f.IntVar(&o.maxSize, "attachment-max-size", attachments.DefaultMaxSize, "Largest file accepted, in bytes.")
 	f.Float64Var(&o.perMinute, "uploads-per-minute", 2, "Uploads a user may make per minute, on average; 0 disables the limit.")
 	f.IntVar(&o.burst, "uploads-burst", 10, "Uploads a user may make at once.")
+	f.Int64Var(&o.dailyBytes, "upload-bytes-per-day", 200<<20, "Bytes a user may upload in a day, across every file; more get 429. It is read from the bucket, so it holds across replicas. 0 disables the cap.")
 	f.IntVar(&o.maxUploads, "max-concurrent-uploads", uploads.DefaultMaxUploads, "Uploads one replica handles at once; more get 503 with Retry-After. Each can hold up to twice --attachment-max-size, plus about 16 MiB of bucket client buffers, so lower this if you raise that. 0 disables the cap.")
 	f.IntVar(&o.maxDownloads, "max-concurrent-downloads", uploads.DefaultMaxDownloads, "Downloads one replica streams at once; more get 503 with Retry-After. 0 disables the cap.")
 	f.IntVar(&o.maxUserUploads, "max-concurrent-uploads-per-user", uploads.DefaultMaxUploadsPerUser, "Uploads one user may run at once on one replica; more get 429 with Retry-After. Must be below --max-concurrent-uploads, so one user can't take every slot. 0 disables the cap.")
@@ -98,8 +100,9 @@ func runUploads(ctx context.Context, o uploadsOptions) error {
 	milo := uploads.Milo{Client: kube}
 	s := &uploads.Server{
 		Files: files, Authn: milo, Authz: milo, Objects: objects,
-		Limiter: ratelimit.NewLimiter(o.perMinute, o.burst),
-		Uploads: uploads.NewSlots(o.maxUploads), Downloads: uploads.NewSlots(o.maxDownloads),
+		Limiter:    ratelimit.NewLimiter(o.perMinute, o.burst),
+		DailyBytes: o.dailyBytes,
+		Uploads:    uploads.NewSlots(o.maxUploads), Downloads: uploads.NewSlots(o.maxDownloads),
 		UploadsPerUser:   uploads.NewUserSlots(o.maxUserUploads),
 		DownloadsPerUser: uploads.NewUserSlots(o.maxUserDownloads),
 	}

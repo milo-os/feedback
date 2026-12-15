@@ -19,6 +19,7 @@ const (
 	reasonReplicaBusy = "replica_busy"
 	reasonUserBusy    = "user_busy"
 	reasonRateLimited = "rate_limited"
+	reasonDailyBytes  = "daily_bytes"
 )
 
 // codes are the status codes each route answers with.
@@ -37,6 +38,7 @@ const (
 	opUpload = "upload"
 	opGet    = "get"
 	opOpen   = "open"
+	opUsage  = "usage"
 )
 
 // Metrics records what feedback-uploads does. A nil *Metrics records
@@ -47,6 +49,7 @@ type Metrics struct {
 	refused      *prometheus.CounterVec
 	bucketErrors *prometheus.CounterVec
 	inFlight     *prometheus.GaugeVec
+	storedBytes  prometheus.Counter
 }
 
 // NewMetrics registers the service's metrics with reg.
@@ -65,18 +68,22 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}, []string{"route"}),
 		refused: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "feedback_uploads_refused_total",
-			Help: "Requests refused before moving a file: replica_busy (503, every slot on the replica taken), user_busy (429, the user's own slots taken) or rate_limited (429).",
+			Help: "Requests refused before moving a file: replica_busy (503, every slot on the replica taken), user_busy (429, the user's own slots taken), rate_limited (429) or daily_bytes (429, the user has uploaded as much as one may in a day).",
 		}, []string{"route", "reason"}),
 		bucketErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "feedback_uploads_bucket_errors_total",
-			Help: "Bucket operations that failed, by operation: upload (storing a file), get (reading its attributes) or open (starting to read it). Missing files aren't errors.",
+			Help: "Bucket operations that failed, by operation: upload (storing a file), get (reading its attributes), open (starting to read it) or usage (adding up what a user uploaded today). Missing files aren't errors.",
 		}, []string{"operation"}),
 		inFlight: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "feedback_uploads_transfers_in_flight",
 			Help: "Transfers holding a slot on this replica.",
 		}, []string{"route"}),
+		storedBytes: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "feedback_uploads_stored_bytes_total",
+			Help: "Bytes of uploads stored in the bucket. Its rate is how fast the bucket is being filled.",
+		}),
 	}
-	reg.MustRegister(m.requests, m.duration, m.refused, m.bucketErrors, m.inFlight)
+	reg.MustRegister(m.requests, m.duration, m.refused, m.bucketErrors, m.inFlight, m.storedBytes)
 	// Start every series at zero, so rates and alerts see the first event.
 	for _, route := range []string{routeUpload, routeDownload} {
 		for _, code := range codes[route] {
@@ -88,7 +95,8 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		m.refused.WithLabelValues(route, reasonUserBusy)
 	}
 	m.refused.WithLabelValues(routeUpload, reasonRateLimited)
-	for _, op := range []string{opUpload, opGet, opOpen} {
+	m.refused.WithLabelValues(routeUpload, reasonDailyBytes)
+	for _, op := range []string{opUpload, opGet, opOpen, opUsage} {
 		m.bucketErrors.WithLabelValues(op)
 	}
 	return m
@@ -116,6 +124,12 @@ func (m *Metrics) instrument(route string, h http.HandlerFunc) http.HandlerFunc 
 func (m *Metrics) refuse(route, reason string) {
 	if m != nil {
 		m.refused.WithLabelValues(route, reason).Inc()
+	}
+}
+
+func (m *Metrics) stored(bytes int) {
+	if m != nil {
+		m.storedBytes.Add(float64(bytes))
 	}
 }
 

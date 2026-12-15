@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -431,4 +433,111 @@ func TestUploadSizeLimit(t *testing.T) {
 			t.Errorf("%s: %d %s, want %d", tc.name, rec.Code, rec.Body, tc.want)
 		}
 	}
+}
+
+func TestDailyBytes(t *testing.T) {
+	s, h := newServer(t) // MaxSize 1024
+	s.DailyBytes = 2500
+	now := time.Now()
+	s.Now = func() time.Time { return now }
+	send := func(token, user, resource string, size int, chunked bool) *httptest.ResponseRecorder {
+		var body io.Reader = bytes.NewReader(bytes.Repeat([]byte("x"), size))
+		if chunked {
+			body = io.MultiReader(body) // hides the length
+		}
+		req := httptest.NewRequest(http.MethodPost, "/users/"+user+"/uploads/"+resource+"?name=a.txt", body)
+		if chunked {
+			req.ContentLength = -1
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "text/plain")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	want := func(what string, rec *httptest.ResponseRecorder, code int) {
+		t.Helper()
+		if rec.Code != code {
+			t.Fatalf("%s: %d %s, want %d", what, rec.Code, rec.Body, code)
+		}
+	}
+
+	// Two files fit, across both kinds of upload, which share the cap.
+	want("first", send("ada", "u1", "submissions", 1000, false), http.StatusCreated)
+	want("second, for a security report", send("ada", "u1", "securityreports", 1000, false), http.StatusCreated)
+	// A third would pass it. With a Content-Length it is refused before the
+	// body is read; without one, once the size is known.
+	rec := send("ada", "u1", "submissions", 501, false)
+	want("over, with a length", rec, http.StatusTooManyRequests)
+	if !strings.Contains(rec.Body.String(), "most files allowed in a day") {
+		t.Errorf("message = %s", rec.Body)
+	}
+	want("over, with no length", send("ada", "u1", "submissions", 501, true), http.StatusTooManyRequests)
+	// Exactly up to the cap is allowed, and then nothing is.
+	want("up to the cap", send("ada", "u1", "submissions", 500, false), http.StatusCreated)
+	want("at the cap", send("ada", "u1", "submissions", 1, false), http.StatusTooManyRequests)
+	want("at the cap, no length", send("ada", "u1", "submissions", 1, true), http.StatusTooManyRequests)
+	// At the cap, a file that says its size is refused before any of it is read.
+	unread := &readCounter{r: strings.NewReader("x")}
+	req := httptest.NewRequest(http.MethodPost, "/users/u1/uploads/submissions?name=a.txt", unread)
+	req.ContentLength = 1
+	req.Header.Set("Authorization", "Bearer ada")
+	req.Header.Set("Content-Type", "text/plain")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	want("at the cap, body unread", rec, http.StatusTooManyRequests)
+	if unread.n != 0 {
+		t.Errorf("read %d bytes of a file that was refused for its size alone", unread.n)
+	}
+	// Someone else has their own.
+	want("another user", send("grace", "u2", "submissions", 1000, false), http.StatusCreated)
+
+	if got := testutil.ToFloat64(s.Metrics.refused.WithLabelValues(routeUpload, reasonDailyBytes)); got != 5 {
+		t.Errorf("refused{daily_bytes} = %v, want 5", got)
+	}
+	if got := testutil.ToFloat64(s.Metrics.storedBytes); got != 3500 {
+		t.Errorf("stored bytes = %v, want 3500", got)
+	}
+
+	// A day on, what was sent no longer counts.
+	now = now.Add(UsageWindow + time.Minute)
+	want("the next day", send("ada", "u1", "submissions", 1000, false), http.StatusCreated)
+
+	// No cap, no limit.
+	s.DailyBytes = 0
+	for i := range 4 {
+		want(fmt.Sprintf("uncapped %d", i), send("ada", "u1", "submissions", 1000, false), http.StatusCreated)
+	}
+}
+
+func TestDailyBytesWhenUsageCannotBeRead(t *testing.T) {
+	s, h := newServer(t)
+	s.DailyBytes = 2500
+	// A closed bucket fails every read.
+	if err := s.Files.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rec := do(h, http.MethodPost, "/users/u1/uploads/submissions?name=a.txt", "ada", "text/plain", []byte("hello"))
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("%d %s (Retry-After %q), want 503 with Retry-After", rec.Code, rec.Body, rec.Header().Get("Retry-After"))
+	}
+	if got := testutil.ToFloat64(s.Metrics.bucketErrors.WithLabelValues(opUsage)); got != 1 {
+		t.Errorf("bucket errors{usage} = %v, want 1", got)
+	}
+	// It stopped there: it didn't go on to store the file.
+	if got := testutil.ToFloat64(s.Metrics.bucketErrors.WithLabelValues(opUpload)); got != 0 {
+		t.Errorf("bucket errors{upload} = %v, want 0: the upload went ahead", got)
+	}
+}
+
+// readCounter counts the bytes read through it.
+type readCounter struct {
+	r io.Reader
+	n int
+}
+
+func (c *readCounter) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
 }

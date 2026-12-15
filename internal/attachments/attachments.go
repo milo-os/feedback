@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"gocloud.dev/blob"
@@ -262,6 +263,31 @@ func (f *File) Open(ctx context.Context) (io.ReadCloser, error) {
 		return nil, err
 	}
 	return r, nil
+}
+
+// UploadedSince is how many bytes owner has uploaded since a time, attached
+// or not. Every upload stays under uploads/ until the bucket's lifecycle rule
+// deletes it a day later, so this counts what was sent, whatever became of
+// it, and needs no state of its own: every replica reads the same answer.
+// since must be within that day.
+func (s *Store) UploadedSince(ctx context.Context, owner string, since time.Time) (int64, error) {
+	var total int64
+	for _, p := range []Purpose{Submission, SecurityReport} {
+		it := s.bucket.List(&blob.ListOptions{Prefix: uploadKey(p, owner, "")})
+		for {
+			obj, err := it.Next(ctx)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return 0, err
+			}
+			if obj.ModTime.After(since) {
+				total += obj.Size
+			}
+		}
+	}
+	return total, nil
 }
 
 // DeleteParent deletes every attachment of a parent.
