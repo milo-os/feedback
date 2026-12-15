@@ -1,0 +1,68 @@
+name: Release Plugin
+
+# Builds and publishes the milo-feedback datumctl plugin, then opens a PR
+# against the datumctl plugin catalog. Separate from build-apiserver.yaml (the
+# feedback image and kustomize bundle) so the two can evolve independently.
+
+on:
+  release:
+    types: ["published"]
+
+jobs:
+  # Build per-platform archives + checksums.txt and attach them to the
+  # release. The catalog entry (milo-os/cli-plugins, plugins/feedback.yaml)
+  # references these asset names.
+  publish-plugin:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Syft CLI
+        run: curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sudo sh -s -- -b /usr/local/bin
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: cmd/milo-feedback/go.mod
+
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Open a PR bumping plugins/feedback.yaml in the catalog to this release.
+  # The action updates an existing entry, so the first entry is added by hand
+  # and this job fails until it has been. Mint and use the GitHub App token in
+  # one job: a masked token passed between jobs arrives empty.
+  update-plugin-index:
+    needs:
+      - publish-plugin
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mint catalog token from the milo-os GitHub App
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.PLUGIN_INDEX_APP_ID }}
+          private-key: ${{ secrets.PLUGIN_INDEX_APP_PRIVATE_KEY }}
+          owner: milo-os
+          repositories: cli-plugins
+
+      - name: Open the catalog PR
+        uses: datum-cloud/actions/update-plugin-index@v1.31.0
+        with:
+          index-repo: milo-os/cli-plugins
+          plugin-name: feedback
+          version: ${{ github.event.release.tag_name }}
+          token: ${{ steps.app-token.outputs.token }}

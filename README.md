@@ -496,10 +496,25 @@ The service's components (`system:feedback-operator`, `system:feedback-sync`,
 `@feedback.miloapis.com`) authenticate with
 client certificates and get Kubernetes RBAC in Milo (`config/milo/rbac`).
 
+## datumctl plugin
+
+`cmd/milo-feedback` is the `feedback` plugin for datumctl: `datumctl feedback`
+searches and lists posts, votes for and follows them, sends feedback and shows
+what happened to it, and `datumctl feedback security` sends a private report
+to the Security Team. It runs as the user's own session in their user context,
+so it needs nothing from this repo at run time but the API. Its commands,
+behaviour without a terminal, and how it is released are in
+[cmd/milo-feedback/README.md](cmd/milo-feedback/README.md).
+
+It is its own Go module, so `task test` and `go build ./...` here don't reach
+it: run `go test ./...` in `cmd/milo-feedback`, as the Feedback Plugin
+workflow does.
+
 ## Layout
 
 ```
 cmd/feedback/             operator, sync, uploads, webhook and version commands
+cmd/milo-feedback/        the datumctl feedback plugin, its own Go module
 internal/attachments/     the attachments bucket
 internal/controller/      reconcilers
 internal/github/          GitHub App auth and GraphQL reads of issues
