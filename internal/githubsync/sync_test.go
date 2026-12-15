@@ -134,6 +134,14 @@ type fakeGitHub struct {
 	milestoneReads, discussionReads []string
 	// listings counts Milestones and DiscussionCategory calls.
 	listings int
+	// files are what File returns, by "org/repo/path" in lower case, and
+	// fileReads counts its calls.
+	files     map[string]*github.File
+	fileReads int
+	// closing are the issues each pull request closes, by key, and
+	// closingReads the refs ClosingIssues was asked for, per call.
+	closing      map[string][]github.IssueRef
+	closingReads [][]github.PullRequestRef
 	// repoMoves are repositories GitHub answers for from another name, as
 	// when one was renamed, keyed "org/repo" in lower case.
 	repoMoves map[string]github.RepositoryRef
@@ -148,7 +156,8 @@ type fakeGitHub struct {
 
 func newFakeGitHub() *fakeGitHub {
 	return &fakeGitHub{issues: map[string]*github.Issue{}, projects: map[string][]github.ProjectItem{}, unindexed: map[string]bool{}, fail: map[string]error{}, reactions: map[string][]github.Reaction{},
-		milestones: map[string]*github.Milestone{}, discussions: map[string]*github.Discussion{}, listedMilestones: map[string]github.Milestone{}, repoVisibility: map[string]string{}}
+		milestones: map[string]*github.Milestone{}, discussions: map[string]*github.Discussion{}, listedMilestones: map[string]github.Milestone{}, repoVisibility: map[string]string{},
+		files: map[string]*github.File{}, closing: map[string][]github.IssueRef{}}
 }
 
 func key(org, repo string, n int32) string {

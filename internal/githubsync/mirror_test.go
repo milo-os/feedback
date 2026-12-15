@@ -130,6 +130,37 @@ func (f *fakeGitHub) Discussion(_ context.Context, installationID int64, owner, 
 	return &cp, nil
 }
 
+func (f *fakeGitHub) File(_ context.Context, installationID int64, owner, repo, path string) (*github.File, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fileReads++
+	k := strings.ToLower(owner + "/" + repo + "/" + path)
+	if err := f.fail[k]; err != nil {
+		return nil, err
+	}
+	file, ok := f.files[k]
+	if !ok {
+		return nil, github.ErrNotFound
+	}
+	cp := *file
+	return &cp, nil
+}
+
+func (f *fakeGitHub) ClosingIssues(_ context.Context, installationID int64, refs []github.PullRequestRef) ([][]github.IssueRef, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closingReads = append(f.closingReads, slices.Clone(refs))
+	out := make([][]github.IssueRef, len(refs))
+	for i, r := range refs {
+		k := key(r.Org, r.Repo, r.Number)
+		if err := f.fail[k]; err != nil {
+			return nil, err
+		}
+		out[i] = slices.Clone(f.closing[k])
+	}
+	return out, nil
+}
+
 func (f *fakeGitHub) DiscussionCategory(_ context.Context, installationID int64, owner, repo, category string) (*github.DiscussionCategory, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

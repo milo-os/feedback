@@ -69,18 +69,23 @@ spec:
                 description: GitHubLink identifies a GitHub issue, milestone or discussion.
                 properties:
                   number:
-                    description: Number is the issue, milestone or discussion number.
+                    description: |-
+                      Number is the issue, milestone or discussion number, or 0 for an
+                      entry from a changelog file.
                     format: int32
                     type: integer
                   updatedAt:
                     description: |-
-                      UpdatedAt is when GitHub last changed the milestone or discussion, as
-                      of the read feedback-sync last synced from. An older read is never
-                      written over a newer one.
+                      UpdatedAt is when GitHub last changed the milestone or discussion, or
+                      when the changelog file was last committed to, as of the read
+                      feedback-sync last synced from. An older read is never written over a
+                      newer one.
                     format: date-time
                     type: string
                   url:
-                    description: URL is the HTML URL on github.com.
+                    description: |-
+                      URL is the HTML URL on github.com. For an entry from a changelog
+                      file, it is the file at the line its Update block starts on.
                     type: string
                 required:
                 - number

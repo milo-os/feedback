@@ -221,6 +221,24 @@ one per org: a sweep treats every post of its org as its own.
   text. `posts` are those of them that have posts. The `repository` of
   `milestones` and `changelog` must make a valid object name, so the org's
   `.github` repository can't be used.
+- **Changelog file.** `changelog.file` names a Mintlify changelog page
+  (`repository`, `path`, and optionally `siteURL`), read from the default
+  branch of a public repository in the source's org. A source can have a
+  discussion category, a file or both. Each `<Update>` block becomes a
+  `ChangelogEntry` named `<org>.<repo>.<YYYY-MM-DD>-<heading slug>`: the
+  first heading is its title (or the `description` if it has none), the
+  `label` its `publishedAt` (`December 11, 2026`), and its Markdown,
+  rendered and sanitised, its body. Links to the docs site's own pages
+  (`/domain-dns/dns`) are made absolute against `siteURL`. `categories` come
+  from the `description` and `tags` through `categoryMapping`. Issue links
+  are kept as for discussions; a pull request link adds the issues the pull
+  request closes, so `Details: [Fix](https://github.com/org/repo/pull/7)`
+  links the post of the issue #7 fixes, or marks it part-shipped. An Update
+  that links one of the changelog category's discussions is that
+  discussion's entry and isn't synced again. `github` links the file at the
+  block's line, with the file's last commit as `updatedAt`. A block without
+  a date in its label or a title is skipped and logged. Renaming a block's
+  heading or date renames its entry.
 - **Releases and entries are written as posts are.** Each object's sync
   holds its lock. Only a direct read of a milestone or discussion creates
   one; a listing updates objects that exist, and has a new item read again.
@@ -241,7 +259,12 @@ one per org: a sweep treats every post of its org as its own.
   Releases are updated from the listing; a discussion is read when its
   entry is missing, older, or has another 👍 count, and every one is read
   on a full sweep, so posts created since are linked. Each release or entry
-  the listing didn't return is read on its own before it is deleted. Their
+  the listing didn't return is read on its own before it is deleted. The
+  changelog file is read every sweep too: its entries are written again
+  only when the file has a newer commit or the sweep is full, from one read
+  of the issues all its linked pull requests close, and those whose block
+  is gone are deleted. A file that is gone or no longer public, or no longer
+  named, deletes its entries; one that can't be read keeps them. Their
   failures count as failed items of the search sweep. A rate limit stops
   them, but the search sweep, whose posts are done, is still recorded
   before the source waits for GitHub's retry time. They aren't added to `status.sweeps.retry` and don't hold back
@@ -572,7 +595,7 @@ context.
 | `merge-chain` | votes moved along merge chains; a hidden target keeps them, with a condition and no hot loop |
 | `submissions` | review created, reviewer recorded, Rejected carried out, Approved through write-back to a post |
 | `github-sync` | issue to post through webhook, JetStream and sync; edits; project Status to state and stage; 👍 through the sweep; hiding label, private repository (through webhook and sweep) and repository made private |
-| `github-delivery` | sub-issue work to picked-up; milestone to release, shipped to released; changelog discussion to entry |
+| `github-delivery` | sub-issue work to picked-up; milestone to release, shipped to released; changelog discussion to entry; changelog file Update to entry, through the pull request it links |
 | `write-back` | approval to exactly one issue with only the public text, its post linked, the vote on the project; a lost createIssue answer retried without a second issue (sync logs that it found it) |
 | `rate-limit` | 429 after the submission limit (`--submission-window=30s` here) |
 | `attachments` | upload, attach, copy, download and delete through `feedback-uploads` and MinIO, called from inside the cluster |

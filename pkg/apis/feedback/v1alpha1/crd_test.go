@@ -210,6 +210,33 @@ func TestCRDs(t *testing.T) {
 		if err := c.Create(ctx, named); err != nil {
 			t.Errorf("repositories that make valid names: %v", err)
 		}
+
+		// A changelog comes from a discussion category, a file or both.
+		file := &v1.ChangelogFile{Repository: "docs", Path: "changelog.mdx", SiteURL: "https://www.datum.net/docs"}
+		both := src("both-org", "both-org")
+		both.Spec.GitHub.Changelog = &v1.ChangelogSource{Repository: "datum", DiscussionCategory: "changelog", File: file}
+		fileOnly := src("file-org", "file-org")
+		fileOnly.Spec.GitHub.Changelog = &v1.ChangelogSource{File: file}
+		for _, ok := range []*v1.FeedbackSource{both, fileOnly} {
+			if err := c.Create(ctx, ok); err != nil {
+				t.Errorf("changelog %+v: %v", ok.Spec.GitHub.Changelog, err)
+			}
+		}
+		bad := src("bad-changelog-org", "bad-changelog-org")
+		bad.Spec.GitHub.Changelog = &v1.ChangelogSource{}
+		expectInvalid(t, c.Create(ctx, bad), "needs a discussion category, a file or both")
+		bad.Spec.GitHub.Changelog = &v1.ChangelogSource{Repository: "datum", File: file}
+		expectInvalid(t, c.Create(ctx, bad), "repository and discussionCategory are set together")
+		for _, f := range []v1.ChangelogFile{
+			{Repository: "docs", Path: "../changelog.mdx"},
+			{Repository: "docs", Path: "/changelog.mdx"},
+			{Repository: "docs", Path: "changelog.mdx", SiteURL: "http://www.datum.net/docs"},
+			{Repository: "docs", Path: "changelog.mdx", SiteURL: "https://www.datum.net/docs/"},
+			{Repository: "under_score", Path: "changelog.mdx"},
+		} {
+			bad.Spec.GitHub.Changelog = &v1.ChangelogSource{File: &f}
+			expectInvalid(t, c.Create(ctx, bad), "spec.github.changelog.file")
+		}
 	})
 
 	t.Run("profiles are named after their user", func(t *testing.T) {

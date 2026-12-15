@@ -499,6 +499,39 @@ func TestDiscussions(t *testing.T) {
 	}
 }
 
+func TestFilesAndClosingIssues(t *testing.T) {
+	e := newEnv(t, fakegithub.Options{})
+	ctx := context.Background()
+	put := func(path, text string) {
+		t.Helper()
+		call(t, e, "PUT", "/_fake/repos/datum-cloud/enhancements/files/"+path, fmt.Sprintf(`{"text": %q}`, text), nil)
+	}
+	put("docs/changelog.mdx", "<Update label=\"December 11, 2026\">\n  ## One\n</Update>\n")
+	f, err := e.dc.File(ctx, "datum-cloud", "enhancements", "docs/changelog.mdx")
+	if err != nil || !strings.Contains(f.Text, "## One") || f.Branch != "main" || f.Visibility != "public" || f.OID == "" || f.Commit == "" || f.CommittedAt.IsZero() {
+		t.Fatalf("File() = %+v, %v", f, err)
+	}
+	// Another commit moves the commit time and object IDs.
+	put("docs/changelog.mdx", "<Update label=\"December 12, 2026\">\n  ## Two\n</Update>\n")
+	g, err := e.dc.File(ctx, "datum-cloud", "enhancements", "docs/changelog.mdx")
+	if err != nil || !g.CommittedAt.After(f.CommittedAt) || g.OID == f.OID || g.Commit == f.Commit {
+		t.Errorf("File() after a commit = %+v, %v; was %+v", g, err, f)
+	}
+	for _, path := range []string{"missing.mdx", "docs"} {
+		if _, err := e.dc.File(ctx, "datum-cloud", "enhancements", path); !errors.Is(err, github.ErrNotFound) {
+			t.Errorf("File(%s) = %v, want ErrNotFound", path, err)
+		}
+	}
+
+	got, err := e.dc.ClosingIssues(ctx, []github.PullRequestRef{
+		{Org: "datum-cloud", Repo: "compute", Number: 50}, {Org: "datum-cloud", Repo: "compute", Number: 52}, {Org: "datum-cloud", Repo: "compute", Number: 99},
+	})
+	if err != nil || len(got) != 3 || !slices.Equal(got[0], []github.IssueRef{{Org: "datum-cloud", Repo: "enhancements", Number: 1}}) ||
+		!slices.Equal(got[1], []github.IssueRef{{Org: "datum-cloud", Repo: "compute", Number: 1}}) || got[2] != nil {
+		t.Errorf("ClosingIssues() = %v, %v", got, err)
+	}
+}
+
 func TestWork(t *testing.T) {
 	e := newEnv(t, fakegithub.Options{})
 	ctx := context.Background()

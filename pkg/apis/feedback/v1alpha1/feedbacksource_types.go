@@ -140,15 +140,54 @@ type MilestoneSource struct {
 	Repository string `json:"repository"`
 }
 
-// ChangelogSource is the discussion category that becomes changelog entries.
+// ChangelogSource is where changelog entries come from: a discussion
+// category, a changelog file, or both.
+// +kubebuilder:validation:XValidation:rule="has(self.repository) == has(self.discussionCategory)",message="repository and discussionCategory are set together"
+// +kubebuilder:validation:XValidation:rule="has(self.repository) || has(self.file)",message="changelog needs a discussion category, a file or both"
 type ChangelogSource struct {
 	// Repository is in the source's org, and must make a valid object name
-	// as for MilestoneSource: changelog entries are named
+	// as for MilestoneSource: entries for its discussions are named
 	// "<org>.<repository>.<number>".
+	// +optional
 	// +kubebuilder:validation:MaxLength=100
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$`
-	Repository         string `json:"repository"`
-	DiscussionCategory string `json:"discussionCategory"`
+	Repository string `json:"repository,omitempty"`
+	// DiscussionCategory is the slug or name of the category in Repository
+	// whose discussions are changelog entries.
+	// +optional
+	DiscussionCategory string `json:"discussionCategory,omitempty"`
+	// File is a Mintlify changelog page whose <Update> blocks are changelog
+	// entries.
+	// +optional
+	File *ChangelogFile `json:"file,omitempty"`
+}
+
+// ChangelogFile is a Mintlify changelog page in a repository of the
+// source's org, read from its default branch. Each <Update> block is an
+// entry: its "## " heading the title, its label ("December 11, 2026") the
+// publish date, and the rest its body. An Update that links one of
+// Repository's discussions is that discussion's entry, so it isn't synced
+// twice.
+type ChangelogFile struct {
+	// Repository is in the source's org, and must make a valid object name
+	// as for MilestoneSource: its entries are named
+	// "<org>.<repository>.<date>-<heading>".
+	// +kubebuilder:validation:MaxLength=100
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$`
+	Repository string `json:"repository"`
+	// Path is the file's path in the repository, such as "changelog.mdx".
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$`
+	// +kubebuilder:validation:XValidation:rule="!self.split('/').exists(p, p == '..' || p == '.')",message="path can't contain . or .. parts"
+	Path string `json:"path"`
+	// SiteURL is where the docs site is published, such as
+	// "https://www.datum.net/docs". Links in the file to the site's own
+	// pages ("/domain-dns/dns") are made absolute against it; without it
+	// they are left as they are.
+	// +optional
+	// +kubebuilder:validation:MaxLength=200
+	// +kubebuilder:validation:Pattern=`^https://[^\s"]+[^/]$`
+	SiteURL string `json:"siteURL,omitempty"`
 }
 
 // FeedbackSourceStatus reports sync health for the source.

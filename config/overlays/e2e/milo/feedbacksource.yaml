@@ -29,6 +29,10 @@ spec:
     changelog:
       repository: changelog
       discussionCategory: changelog
+      file:
+        repository: docs
+        path: changelog.mdx
+        siteURL: https://docs.example.test
   statusMapping:
     "": none
     "Backlog": backlog

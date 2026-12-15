@@ -27,7 +27,8 @@ spec:
       openAPIV3Schema:
         description: |-
           ChangelogEntry maps to a discussion in the FeedbackSource's changelog
-          category. Only feedback-sync writes entries; everyone can read them.
+          category, or an Update block of its changelog file. Only feedback-sync
+          writes entries; everyone can read them.
         properties:
           apiVersion:
             description: |-
@@ -47,14 +48,18 @@ spec:
           metadata:
             type: object
           status:
-            description: ChangelogEntryStatus is synced from the discussion.
+            description: ChangelogEntryStatus is synced from the discussion or Update
+              block.
             properties:
               bodyHTML:
-                description: BodyHTML is the discussion body, sanitised like post
-                  bodies.
+                description: |-
+                  BodyHTML is the discussion body, or the Update block's Markdown
+                  rendered, sanitised like post bodies.
                 type: string
               categories:
-                description: Categories are mapped from discussion labels.
+                description: |-
+                  Categories are mapped from discussion labels, or from an Update
+                  block's description and tags.
                 items:
                   type: string
                 type: array
@@ -63,18 +68,23 @@ spec:
                 description: GitHubLink identifies a GitHub issue, milestone or discussion.
                 properties:
                   number:
-                    description: Number is the issue, milestone or discussion number.
+                    description: |-
+                      Number is the issue, milestone or discussion number, or 0 for an
+                      entry from a changelog file.
                     format: int32
                     type: integer
                   updatedAt:
                     description: |-
-                      UpdatedAt is when GitHub last changed the milestone or discussion, as
-                      of the read feedback-sync last synced from. An older read is never
-                      written over a newer one.
+                      UpdatedAt is when GitHub last changed the milestone or discussion, or
+                      when the changelog file was last committed to, as of the read
+                      feedback-sync last synced from. An older read is never written over a
+                      newer one.
                     format: date-time
                     type: string
                   url:
-                    description: URL is the HTML URL on github.com.
+                    description: |-
+                      URL is the HTML URL on github.com. For an entry from a changelog
+                      file, it is the file at the line its Update block starts on.
                     type: string
                 required:
                 - number

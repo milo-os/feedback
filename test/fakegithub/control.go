@@ -355,6 +355,38 @@ func (s *Server) routeControl() {
 		return nil, nil
 	}))
 
+	// Files on the default branch.
+	h("PUT /_fake/repos/{org}/{repo}/files/{path...}", s.change(func(r *http.Request) (any, error) {
+		in := FileInput{}
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		rp, err := s.findRepo(r.PathValue("org"), r.PathValue("repo"))
+		if err != nil {
+			return nil, err
+		}
+		return viewFile(s.putFile(rp, r.PathValue("path"), in.Text)), nil
+	}))
+	h("GET /_fake/repos/{org}/{repo}/files/{path...}", s.read(func(r *http.Request) (any, error) {
+		rp, err := s.findRepo(r.PathValue("org"), r.PathValue("repo"))
+		if err != nil {
+			return nil, err
+		}
+		f := rp.files[r.PathValue("path")]
+		if f == nil {
+			return nil, notFoundf("no file %s in %s", r.PathValue("path"), rp.fullName())
+		}
+		return viewFile(f), nil
+	}))
+	h("DELETE /_fake/repos/{org}/{repo}/files/{path...}", s.change(func(r *http.Request) (any, error) {
+		rp, err := s.findRepo(r.PathValue("org"), r.PathValue("repo"))
+		if err != nil {
+			return nil, err
+		}
+		delete(rp.files, r.PathValue("path"))
+		return nil, nil
+	}))
+
 	// Discussions.
 	h("PUT /_fake/repos/{org}/{repo}/discussions/{number}", s.change(func(r *http.Request) (any, error) {
 		in := DiscussionInput{}

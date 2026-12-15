@@ -70,19 +70,60 @@ spec:
                       entries.
                     properties:
                       discussionCategory:
+                        description: |-
+                          DiscussionCategory is the slug or name of the category in Repository
+                          whose discussions are changelog entries.
                         type: string
+                      file:
+                        description: |-
+                          File is a Mintlify changelog page whose <Update> blocks are changelog
+                          entries.
+                        properties:
+                          path:
+                            description: Path is the file's path in the repository,
+                              such as "changelog.mdx".
+                            maxLength: 255
+                            pattern: ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: path can't contain . or .. parts
+                              rule: '!self.split(''/'').exists(p, p == ''..'' || p
+                                == ''.'')'
+                          repository:
+                            description: |-
+                              Repository is in the source's org, and must make a valid object name
+                              as for MilestoneSource: its entries are named
+                              "<org>.<repository>.<date>-<heading>".
+                            maxLength: 100
+                            pattern: ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$
+                            type: string
+                          siteURL:
+                            description: |-
+                              SiteURL is where the docs site is published, such as
+                              "https://www.datum.net/docs". Links in the file to the site's own
+                              pages ("/domain-dns/dns") are made absolute against it; without it
+                              they are left as they are.
+                            maxLength: 200
+                            pattern: ^https://[^\s"]+[^/]$
+                            type: string
+                        required:
+                        - path
+                        - repository
+                        type: object
                       repository:
                         description: |-
                           Repository is in the source's org, and must make a valid object name
-                          as for MilestoneSource: changelog entries are named
+                          as for MilestoneSource: entries for its discussions are named
                           "<org>.<repository>.<number>".
                         maxLength: 100
                         pattern: ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$
                         type: string
-                    required:
-                    - discussionCategory
-                    - repository
                     type: object
+                    x-kubernetes-validations:
+                    - message: repository and discussionCategory are set together
+                      rule: has(self.repository) == has(self.discussionCategory)
+                    - message: changelog needs a discussion category, a file or both
+                      rule: has(self.repository) || has(self.file)
                   installationID:
                     description: InstallationID is the GitHub App installation ID
                       for Org.

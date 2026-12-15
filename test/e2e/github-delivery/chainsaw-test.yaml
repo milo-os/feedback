@@ -13,6 +13,9 @@ spec:
         Release linking the post on it; closing it ships the post.
       - A changelog discussion linking an issue becomes a ChangelogEntry
         linking its post, which is then released.
+      - An <Update> in the Mintlify changelog file linking a pull request
+        becomes a ChangelogEntry linking the post of the issue the pull
+        request closes, which is then released.
   steps:
     - name: work
       try:
@@ -47,6 +50,9 @@ spec:
               cleanup_posts "$(fgh_post gh-delivery 1)" ${n:+"$(fgh_post enhancements "$n")"}
               milo delete releases.feedback.miloapis.com "$GH_ORG.enhancements.41" --ignore-not-found --wait=false || true
               milo delete changelogentries.feedback.miloapis.com "$GH_ORG.changelog.5" --ignore-not-found --wait=false || true
+              fake DELETE "/_fake/repos/$GH_ORG/docs" >/dev/null || true
+              cleanup_posts "$(fgh_post gh-delivery 3)"
+              milo delete changelogentries.feedback.miloapis.com "$GH_ORG.docs.2026-12-11-wildcard-hostnames-ship" --ignore-not-found --wait=false || true
 
     - name: release
       try:
@@ -84,4 +90,39 @@ spec:
                 "{\"title\":\"Wildcard certificates ship\",\"body\":\"Ships $GH_ORG/gh-delivery#1.\",\"category\":\"changelog\"}"
               e=$GH_ORG.changelog.5
               eventually 60 "entry $e links the post" is "$p" jget changelogentry "$e" '{.status.posts[0]}'
+              eventually 60 "which is then released" is released jget post "$p" '{.status.delivery.stage}'
+
+    - name: changelog-file
+      try:
+        - script:
+            shell: bash
+            content: |
+              . ../lib.sh
+              fake_connect
+              fgh "issue 3" PUT "/_fake/repos/$GH_ORG/gh-delivery/issues/3" '{"title":"Wildcard hostnames","type":"Feedback","labels":["Build"]}'
+              p=$(fgh_post gh-delivery 3)
+              eventually 60 "post $p is synced" jget post "$p" '{.metadata.name}'
+              fgh "pull request 30" PUT "/_fake/repos/$GH_ORG/gh-delivery/pulls/30" '{"title":"Serve wildcard hostnames","state":"MERGED"}'
+              fgh "it closes issue 3" POST "/_fake/repos/$GH_ORG/gh-delivery/issues/3/closing-pull-requests" '{"number":30}'
+              fgh_repo docs '{}'
+              text=$(cat <<MDX
+              ---
+              title: "Changelog"
+              ---
+
+              <Update label="December 11, 2026" description="Networking" tags={["New"]}>
+                ## Wildcard hostnames ship
+
+                Load balancers serve \`*.example.com\`. See [hostnames](/load-balancers/hostnames).
+
+                Details: [Serve wildcard hostnames](https://github.com/$GH_ORG/gh-delivery/pull/30) (#30)
+              </Update>
+              MDX
+              )
+              fgh "the changelog file" PUT "/_fake/repos/$GH_ORG/docs/files/changelog.mdx" "$(jq -n --arg text "$text" '{text: $text}')"
+              e=$GH_ORG.docs.2026-12-11-wildcard-hostnames-ship
+              eventually 60 "entry $e links the post the pull request closes" is "$p" jget changelogentry "$e" '{.status.posts[0]}'
+              is "Wildcard hostnames ship" jget changelogentry "$e" '{.status.title}' || fail "entry: $(jget changelogentry "$e" '{.status}')"
+              has_link() { jget changelogentry "$e" '{.status.bodyHTML}' | grep -q 'href="https://docs.example.test/load-balancers/hostnames"'; }
+              has_link || fail "the site link isn't absolute: $(jget changelogentry "$e" '{.status.bodyHTML}')"
               eventually 60 "which is then released" is released jget post "$p" '{.status.delivery.stage}'

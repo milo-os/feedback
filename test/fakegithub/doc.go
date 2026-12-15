@@ -112,6 +112,9 @@
 //	DELETE /_fake/repos/{org}/{repo}/milestones/{n}
 //	PUT    /_fake/repos/{org}/{repo}/discussions/{n}   {"title": "Release", "body": "...", "category": "changelog", "labels": ["x"], "thumbsUp": 3}
 //	DELETE /_fake/repos/{org}/{repo}/discussions/{n}
+//	PUT    /_fake/repos/{org}/{repo}/files/{path}       {"text": "..."}  (one commit to the default branch, main)
+//	GET    /_fake/repos/{org}/{repo}/files/{path}
+//	DELETE /_fake/repos/{org}/{repo}/files/{path}
 //
 //	PUT    /_fake/orgs/{org}/projects/{n}     {"title": "Roadmap", "fields": [
 //	         {"name": "Status", "dataType": "SINGLE_SELECT", "options": ["Todo", "Done"]}, {"name": "Votes", "dataType": "NUMBER"}]}
