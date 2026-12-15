@@ -33,6 +33,9 @@ spec:
         repository: docs
         path: changelog.mdx
         siteURL: https://docs.example.test
+    writeBack:
+      repositories:
+        exclude: ["docs"]
   statusMapping:
     "": none
     "Backlog": backlog

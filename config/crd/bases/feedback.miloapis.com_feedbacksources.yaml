@@ -227,6 +227,32 @@ spec:
                         type: array
                         x-kubernetes-list-type: set
                     type: object
+                  writeBack:
+                    description: |-
+                      WriteBack lets staff create approved submissions' issues in the org's
+                      repositories (SubmissionReview.spec.repository). Without it, none can
+                      be chosen.
+                    properties:
+                      repositories:
+                        description: |-
+                          Repositories narrows the repositories that can be chosen. Only ones
+                          the source syncs ever can, since the issue must become a post; with
+                          no patterns, all of those.
+                        properties:
+                          exclude:
+                            items:
+                              pattern: ^([A-Za-z0-9._*?-]|\[([A-Za-z0-9._](-[A-Za-z0-9._])?)+\])+$
+                              type: string
+                            type: array
+                            x-kubernetes-list-type: set
+                          include:
+                            items:
+                              pattern: ^([A-Za-z0-9._*?-]|\[([A-Za-z0-9._](-[A-Za-z0-9._])?)+\])+$
+                              type: string
+                            type: array
+                            x-kubernetes-list-type: set
+                        type: object
+                    type: object
                 required:
                 - installationID
                 - org
@@ -444,6 +470,17 @@ spec:
                     format: date-time
                     type: string
                 type: object
+              writeBackRepositories:
+                description: |-
+                  WriteBackRepositories are the names of the org's repositories an
+                  approved submission's issue can be created in, sorted: those
+                  spec.github.writeBack selects that are public, aren't archived, have
+                  issues turned on and have the issue type write-back uses. Every search
+                  sweep lists them again. Clients offer these to staff.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
             type: object
         type: object
         x-kubernetes-validations:

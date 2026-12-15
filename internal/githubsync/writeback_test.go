@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +30,8 @@ type fakeWriter struct {
 	mu      sync.Mutex
 	issues  []github.CreatedIssue
 	creates int
+	// targets are the repositories issues were looked up to be created in.
+	targets []string
 	// hideRecent makes RecentIssues return nothing, as a lagging read
 	// would.
 	hideRecent bool
@@ -54,6 +57,9 @@ func (f *fakeWriter) IssueTarget(_ context.Context, _ int64, owner, repo, issueT
 	if issueType != "Feedback" {
 		return nil, github.ErrNotFound
 	}
+	f.mu.Lock()
+	f.targets = append(f.targets, owner+"/"+repo)
+	f.mu.Unlock()
 	return &github.IssueTarget{RepositoryID: "R_" + repo, IssueTypeID: "IT_feedback"}, nil
 }
 
@@ -243,6 +249,116 @@ func TestIssueWriter(t *testing.T) {
 	reconcileReview(t, w, name)
 	if creates, adds := gh.counts(); creates != 1 || adds != 1 {
 		t.Errorf("later reconciles wrote to GitHub: %d creates, %d adds", creates, adds)
+	}
+}
+
+// TestIssueWriterChosenRepository: the issue goes where the review says, and
+// only where the org's source allows.
+func TestIssueWriterChosenRepository(t *testing.T) {
+	ctx := context.Background()
+	c := milo(t)
+	src := sweepSource(t, c)
+	org := src.Spec.GitHub.Org
+	src.Spec.GitHub.Repositories = v1.RepositorySelector{Include: []string{"*"}, Exclude: []string{"infra"}}
+	src.Spec.GitHub.WriteBack = &v1.WriteBackSource{Repositories: v1.RepositorySelector{Exclude: []string{"docs"}}}
+	if err := c.Update(ctx, src); err != nil {
+		t.Fatal(err)
+	}
+	src.Status.WriteBackRepositories = []string{"DNS", "enhancements"}
+	if err := c.Status().Update(ctx, src); err != nil {
+		t.Fatal(err)
+	}
+	gh := &fakeWriter{}
+	w := &IssueWriter{Client: c, GitHub: gh, Repository: org + "/enhancements", IssueType: "Feedback"}
+	review := func(suffix, repository string) string {
+		t.Helper()
+		r := &v1.SubmissionReview{ObjectMeta: metav1.ObjectMeta{Name: uniq(t) + suffix}, Spec: v1.SubmissionReviewSpec{
+			Decision: v1.ReviewDecisionApproved, PublicTitle: "t", PublicBody: "b", Repository: repository}}
+		if err := c.Create(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+		return r.Name
+	}
+
+	chosen := review("-chosen", strings.ToUpper(org)+"/dns")
+	reconcileReview(t, w, chosen)
+	reconcileReview(t, w, chosen)
+	if is := getReview(t, c, chosen).Status.Issue; is == nil || is.Org != org || is.Repository != "DNS" {
+		t.Errorf("status.issue = %+v, want it in %s/DNS", is, org)
+	}
+	if !slices.Equal(gh.targets, []string{org + "/DNS"}) {
+		t.Errorf("issues created in %v", gh.targets)
+	}
+
+	// Not selected by write-back, and not synced at all: neither is
+	// written to, whatever admission let through.
+	for i, repo := range []string{"docs", "infra"} {
+		name := review(fmt.Sprintf("-refused-%d", i), org+"/"+repo)
+		if _, err := w.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}}); err == nil {
+			t.Errorf("Reconcile(%s) succeeded", repo)
+		}
+		if r := getReview(t, c, name); r.Status.IssueRequestedAt != nil || r.Status.Issue != nil {
+			t.Errorf("%s: status = %+v", repo, r.Status)
+		}
+	}
+	if len(gh.targets) != 1 {
+		t.Errorf("issues created in %v", gh.targets)
+	}
+}
+
+// TestWriteBackRepositories: each search sweep lists what staff can choose.
+func TestWriteBackRepositories(t *testing.T) {
+	ctx := context.Background()
+	c := milo(t)
+	gh := newFakeGitHub()
+	src := sweepSource(t, c)
+	src.Spec.GitHub.Repositories = v1.RepositorySelector{Include: []string{"*"}, Exclude: []string{"infra"}}
+	src.Spec.GitHub.Issues.IssueTypes = []string{"Enhancement", "feedback"}
+	src.Spec.GitHub.WriteBack = &v1.WriteBackSource{Repositories: v1.RepositorySelector{Exclude: []string{"test-*"}}}
+	if err := c.Update(ctx, src); err != nil {
+		t.Fatal(err)
+	}
+	all := []string{"Bug", "Feedback"}
+	gh.issueRepos = []github.IssueRepository{
+		{Name: "enhancements", IssueTypes: all}, {Name: "dns", IssueTypes: all}, {Name: "infra", IssueTypes: all},
+		{Name: "test-infra", IssueTypes: all}, {Name: "untyped", IssueTypes: []string{"Bug"}},
+	}
+	r := &SourceReconciler{Client: c, Syncer: newSyncer(c, gh), WriteBackIssueType: "Feedback"}
+	_, got := sweepNow(t, r, src)
+	if want := []string{"dns", "enhancements"}; !slices.Equal(got.Status.WriteBackRepositories, want) {
+		t.Fatalf("writeBackRepositories = %v, want %v", got.Status.WriteBackRepositories, want)
+	}
+
+	// A failed listing keeps the last one, and says so.
+	gh.issueReposErr = errors.New("GitHub is down")
+	_, got = sweepNow(t, r, src)
+	if len(got.Status.WriteBackRepositories) != 2 || !strings.Contains(got.Status.Conditions[0].Message, "GitHub is down") {
+		t.Errorf("after a failure: %v, %+v", got.Status.WriteBackRepositories, got.Status.Conditions)
+	}
+	gh.issueReposErr = nil
+
+	// Nothing is offered when the source doesn't sync the issue type, opts
+	// out, or write-back is off.
+	for what, change := range map[string]func(){
+		"type not synced": func() { got.Spec.GitHub.Issues.IssueTypes = []string{"Feature"} },
+		"opted out":       func() { got.Spec.GitHub.WriteBack = nil },
+		"write-back off":  func() { r.WriteBackIssueType = "" },
+	} {
+		r.WriteBackIssueType = "Feedback"
+		got.Spec = *src.Spec.DeepCopy()
+		if err := c.Update(ctx, got); err != nil {
+			t.Fatal(err)
+		}
+		if _, got = sweepNow(t, r, src); len(got.Status.WriteBackRepositories) != 2 {
+			t.Fatalf("%s: started from %v", what, got.Status.WriteBackRepositories)
+		}
+		change()
+		if err := c.Update(ctx, got); err != nil {
+			t.Fatal(err)
+		}
+		if _, got = sweepNow(t, r, src); len(got.Status.WriteBackRepositories) != 0 {
+			t.Errorf("%s: writeBackRepositories = %v, want none", what, got.Status.WriteBackRepositories)
+		}
 	}
 }
 

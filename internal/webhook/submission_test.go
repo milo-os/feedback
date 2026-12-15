@@ -74,16 +74,35 @@ func TestReviewCheck(t *testing.T) {
 		&v1.Post{ObjectMeta: metav1.ObjectMeta{Name: "open"}},
 		&v1.Post{ObjectMeta: metav1.ObjectMeta{Name: "hidden"}, Spec: v1.PostSpec{Hidden: true}},
 	).Build()
-	c := ReviewCheck{Posts: posts}
+	source := func(name string, wb *v1.WriteBackSource, repos ...string) *v1.FeedbackSource {
+		return &v1.FeedbackSource{ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec:   v1.FeedbackSourceSpec{GitHub: v1.GitHubSource{Org: name, WriteBack: wb}},
+			Status: v1.FeedbackSourceStatus{WriteBackRepositories: repos}}
+	}
+	sources := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		source("datum-cloud", &v1.WriteBackSource{}, "dns", "enhancements"),
+		// Opted out since its last sweep listed them.
+		source("milo-os", nil, "milo"),
+	).Build()
+	c := ReviewCheck{Posts: posts, Sources: sources}
 	staff := authenticationv1.UserInfo{Username: "staff@datum.net"}
 	review := func(d v1.ReviewDecision, into string) *v1.SubmissionReview {
 		return &v1.SubmissionReview{Spec: v1.SubmissionReviewSpec{Decision: d, MergedInto: into, Reason: "r"}}
+	}
+	approve := func(repository string) *v1.SubmissionReview {
+		return &v1.SubmissionReview{Spec: v1.SubmissionReviewSpec{Decision: v1.ReviewDecisionApproved, PublicTitle: "t", PublicBody: "b", Repository: repository}}
 	}
 	for _, tc := range []struct {
 		name    string
 		obj     *v1.SubmissionReview
 		allowed bool
 	}{
+		{"approve into the default repository", approve(""), true},
+		{"approve into an offered repository", approve("datum-cloud/dns"), true},
+		{"approve, ignoring case", approve("Datum-Cloud/DNS"), true},
+		{"approve into a repository not offered", approve("datum-cloud/infra"), false},
+		{"approve into an org that opted out", approve("milo-os/milo"), false},
+		{"approve into an org with no source", approve("elsewhere/repo"), false},
 		{"merge into a visible post", review(v1.ReviewDecisionMerged, "open"), true},
 		{"merge into a hidden post", review(v1.ReviewDecisionMerged, "hidden"), false},
 		{"merge into a missing post", review(v1.ReviewDecisionMerged, "nope"), false},

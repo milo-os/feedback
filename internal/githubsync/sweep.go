@@ -113,6 +113,10 @@ type SourceReconciler struct {
 	// points left, it waits for the limit to reset. Defaults to
 	// DefaultMinRateLimit.
 	MinRateLimit int
+	// WriteBackIssueType is the issue type approved submissions' issues
+	// get. Empty means write-back is off, and no source lists repositories
+	// for it.
+	WriteBackIssueType string
 
 	// sweeps carries requests for a sweep now, from RequestSweep.
 	sweeps chan event.TypedGenericEvent[*v1.FeedbackSource]
@@ -371,6 +375,17 @@ func (r *SourceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		if itemsFailed {
 			log.Error(sweepErr, "Some issues failed to sync", "kind", p.search, "postsSynced", synced)
 			problems = append(problems, sweepErr.Error())
+		}
+		// On failure the last list stays, and the next sweep reads it again.
+		repos, err := r.writeBackRepositories(ctx, &src)
+		if ctx.Err() != nil {
+			return ctrl.Result{}, ctx.Err()
+		}
+		if err != nil {
+			log.Error(err, "Listing the repositories for approved submissions failed")
+			problems = append(problems, err.Error())
+		} else {
+			st.WriteBackRepositories = repos
 		}
 	}
 
@@ -954,6 +969,8 @@ type sourceStatus struct {
 	LastReconcile *v1.ReconcileStatus `json:"lastReconcile,omitempty"`
 	RateLimit     *v1.RateLimitStatus `json:"rateLimit,omitempty"`
 	Sweeps        *v1.SweepStatus     `json:"sweeps,omitempty"`
+
+	WriteBackRepositories []string `json:"writeBackRepositories,omitempty"`
 }
 
 // statusOf is what sweeps last wrote to the source's status.
@@ -962,6 +979,8 @@ func statusOf(src *v1.FeedbackSource) sourceStatus {
 		LastReconcile: src.Status.LastReconcile.DeepCopy(),
 		RateLimit:     src.Status.RateLimit.DeepCopy(),
 		Sweeps:        src.Status.Sweeps.DeepCopy(),
+
+		WriteBackRepositories: slices.Clone(src.Status.WriteBackRepositories),
 	}
 	if c := meta.FindStatusCondition(src.Status.Conditions, v1.FeedbackSourceConditionReady); c != nil {
 		st.Conditions = []metav1.Condition{*c}

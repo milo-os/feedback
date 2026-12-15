@@ -14,6 +14,8 @@ spec:
         public title and body only, with a footer linking the staff portal.
         Its post syncs back, the submission links it, and the submitter's
         vote reaches the project's Votes field.
+      - Staff can choose another repository the source offers; one it
+        doesn't offer is refused, and the decision can still be made.
       - When GitHub creates the issue but the answer is lost, the retry
         finds that issue instead of creating a second.
   steps:
@@ -58,6 +60,11 @@ spec:
               # A failure lost-answer armed but never used would meet the
               # next test's createIssue.
               fake DELETE /_fake/failures >/dev/null || true
+              r=$(fgh_post wb-chosen 1)
+              cleanup_posts "$r"
+              fake DELETE "/_fake/repos/$GH_ORG/wb-chosen" >/dev/null || true
+              milo delete submissions.feedback.miloapis.com e2e-wb-chosen --ignore-not-found --wait=false || true
+              milo delete submissionreviews.feedback.miloapis.com e2e-wb-chosen --ignore-not-found --wait=false || true
               for s in e2e-wb-approve e2e-wb-lost; do
                 n=$(jget submissionreview $s '{.status.issue.number}' 2>/dev/null || true)
                 if [ -n "$n" ]; then
@@ -67,6 +74,33 @@ spec:
                 milo delete submissions.feedback.miloapis.com $s --ignore-not-found --wait=false || true
                 milo delete submissionreviews.feedback.miloapis.com $s --ignore-not-found --wait=false || true
               done
+
+    - name: chosen-repository
+      try:
+        - script:
+            shell: bash
+            content: |
+              . ../lib.sh
+              fake_connect
+              fgh "clear the write log" DELETE /_fake/writes
+              fgh_repo wb-chosen
+              offered() { jget feedbacksource "$GH_ORG" '{.status.writeBackRepositories}' | jq -e --arg r "$1" 'index($r) != null'; }
+              eventually 60 "a sweep offers the new repository" offered wb-chosen
+              offered enhancements >/dev/null || fail "enhancements isn't offered"
+              for r in private-notes docs; do ! offered $r >/dev/null || fail "$r is offered"; done
+              submit test-user e2e-wb-chosen
+              eventually 60 "the review exists" jget submissionreview e2e-wb-chosen '{.metadata.name}'
+              approve() { echo "{\"spec\":{\"decision\":\"Approved\",\"publicTitle\":\"Write-back e2e: chosen\",\"publicBody\":\"In another repository.\",\"repository\":\"$1\"}}"; }
+              for r in private-notes nowhere; do
+                expect 403 "approving into $r is refused" staff-user PATCH "$(url platform submissionreviews/e2e-wb-chosen)" "$(approve "$GH_ORG/$r")"
+              done
+              expect 200 "staff-user approves into wb-chosen" staff-user PATCH "$(url platform submissionreviews/e2e-wb-chosen)" "$(approve "$GH_ORG/wb-chosen")"
+              eventually 90 "the issue is in wb-chosen" is "wb-chosen#1" jget submissionreview e2e-wb-chosen '{.status.issue.repository}#{.status.issue.number}'
+              p=$(fgh_post wb-chosen 1)
+              eventually 90 "the submission links its post" is "$p" jget submission e2e-wb-chosen '{.status.postRef.name}'
+              created=$(fake_jq length GET '/_fake/writes?op=createIssue')
+              [ "$created" = 1 ] || fail "$created issues created, want 1"
+              eventually 90 "the vote reaches the project" is 1 fake_jq '.projectItems[0].values.Votes' GET "/_fake/repos/$GH_ORG/wb-chosen/issues/1"
 
     - name: lost-answer
       try:

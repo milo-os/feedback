@@ -31,7 +31,7 @@ func Register(mgr manager.Manager, o Options) {
 	s.Register("/validate-submission", &webhook.Admission{Handler: SubmissionCheck{
 		Submissions: c, Limit: o.SubmissionLimit, Window: o.SubmissionWindow, Admitted: NewAdmitted(),
 	}})
-	s.Register("/validate-submissionreview", &webhook.Admission{Handler: ReviewCheck{Posts: c}})
+	s.Register("/validate-submissionreview", &webhook.Admission{Handler: ReviewCheck{Posts: c, Sources: c}})
 	s.Register("/validate-securityreport", &webhook.Admission{Handler: SecurityReportCheck{}})
 	s.Register("/mutate-securityreport-status", &webhook.Admission{Handler: SecurityTimeline{}})
 }

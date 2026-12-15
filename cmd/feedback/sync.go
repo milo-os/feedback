@@ -94,7 +94,7 @@ Issues and organization Projects write access for them.`,
 	f.StringVar(&o.privateKeyFile, "github-app-private-key-file", "", "File holding the GitHub App's PEM private key. Empty reads the key from GITHUB_APP_PRIVATE_KEY.")
 	f.StringVar(&o.githubURL, "github-api-url", github.DefaultBaseURL, "GitHub API base URL.")
 	f.BoolVar(&o.writeBack, "write-back", false, "Create issues for approved submissions and write vote totals to project votes fields.")
-	f.StringVar(&o.writeBackRepository, "write-back-repository", "datum-cloud/enhancements", "Repository, as <org>/<repo>, approved submissions' issues are created in. Its org needs a FeedbackSource.")
+	f.StringVar(&o.writeBackRepository, "write-back-repository", "datum-cloud/enhancements", "Repository, as <org>/<repo>, approved submissions' issues are created in when their review names none. Its org needs a FeedbackSource.")
 	f.StringVar(&o.writeBackIssueType, "write-back-issue-type", "Feedback", "Issue type approved submissions' issues get.")
 	f.StringVar(&o.submissionURL, "submission-url", "", "Staff portal URL of a submission, with {name} for its name, linked from its issue's footer. Empty leaves the link out.")
 	f.DurationVar(&o.votesInterval, "votes-interval", githubsync.DefaultVotesInterval, "Least time between two writes of one post's votes field.")
@@ -206,6 +206,9 @@ func runSync(o syncOptions) error {
 		Overlap:           o.overlap,
 		Retry:             o.retry,
 		MinRateLimit:      o.minRateLimit,
+	}
+	if o.writeBack {
+		r.WriteBackIssueType = o.writeBackIssueType
 	}
 	if err := r.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setting up the sweep: %w", err)

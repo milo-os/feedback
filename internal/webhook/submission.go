@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	admissionv1 "k8s.io/api/admission/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/duration"
@@ -171,9 +173,13 @@ func (c SubmissionCheck) now() time.Time {
 // +kubebuilder:webhook:path=/validate-submissionreview,mutating=false,failurePolicy=fail,sideEffects=None,groups=feedback.miloapis.com,resources=submissionreviews,verbs=create;update,versions=v1alpha1,name=submissionreview.feedback.miloapis.com,admissionReviewVersions=v1
 
 // ReviewCheck admits a Merged decision only into a post people can see: it
-// must exist, not be hidden and not be merged itself.
+// must exist, not be hidden and not be merged itself. It admits an Approved
+// decision that names a repository only when the org's FeedbackSource offers
+// it: a decision can't change, so one that could never be carried out would
+// leave the submission stuck.
 type ReviewCheck struct {
-	Posts client.Reader
+	Posts   client.Reader
+	Sources client.Reader
 }
 
 var _ admission.Handler = ReviewCheck{}
@@ -184,7 +190,8 @@ func (c ReviewCheck) Handle(ctx context.Context, req admission.Request) admissio
 	if err := json.Unmarshal(req.Object.Raw, review); err != nil {
 		return admission.Errored(http.StatusBadRequest, err)
 	}
-	if review.Spec.Decision != v1.ReviewDecisionMerged {
+	merged := review.Spec.Decision == v1.ReviewDecisionMerged
+	if !merged && (review.Spec.Decision != v1.ReviewDecisionApproved || review.Spec.Repository == "") {
 		return admission.Allowed("")
 	}
 	if req.Operation == admissionv1.Update {
@@ -196,5 +203,26 @@ func (c ReviewCheck) Handle(ctx context.Context, req admission.Request) admissio
 			return admission.Allowed("")
 		}
 	}
-	return checkPost(ctx, c.Posts, review.Spec.MergedInto)
+	if merged {
+		return checkPost(ctx, c.Posts, review.Spec.MergedInto)
+	}
+	return checkRepository(ctx, c.Sources, review.Spec.Repository)
+}
+
+// checkRepository admits a repository that its org's FeedbackSource lists
+// for approved submissions' issues.
+func checkRepository(ctx context.Context, sources client.Reader, repository string) admission.Response {
+	org, repo, _ := strings.Cut(repository, "/")
+	var src v1.FeedbackSource
+	err := sources.Get(ctx, client.ObjectKey{Name: strings.ToLower(org)}, &src)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return admission.Errored(http.StatusInternalServerError, err)
+	}
+	// The list is as old as the last sweep; turning write-back off counts
+	// at once.
+	if err != nil || src.Spec.GitHub.WriteBack == nil ||
+		!slices.ContainsFunc(src.Status.WriteBackRepositories, func(r string) bool { return strings.EqualFold(r, repo) }) {
+		return admission.Denied(fmt.Sprintf("an issue can't be created in %s: choose one of the repositories in a FeedbackSource's status.writeBackRepositories", repository))
+	}
+	return admission.Allowed("")
 }

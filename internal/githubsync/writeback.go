@@ -1,10 +1,12 @@
 package githubsync
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -101,8 +103,38 @@ func (a App) SetVotes(ctx context.Context, installationID int64, projectID, item
 	return a.Client(installationID).SetVotes(ctx, projectID, itemID, fieldID, votes)
 }
 
-// IssueWriter creates the GitHub issue for each approved submission: in
-// Repository, of IssueType, from the review's public title and body, with
+// writeBackSelected reports whether staff can choose the source's
+// repository repo for an approved submission's issue, as far as its spec
+// says.
+func writeBackSelected(src *v1.GitHubSource, repo string) bool {
+	return src.WriteBack != nil && repositorySelected(src.Repositories, repo) && repositorySelected(src.WriteBack.Repositories, repo)
+}
+
+// writeBackRepositories lists the repositories staff can choose for an
+// approved submission's issue. There are none when write-back is off, the
+// source doesn't opt in, or it doesn't sync the issue type, as the issue
+// would never become a post.
+func (r *SourceReconciler) writeBackRepositories(ctx context.Context, src *v1.FeedbackSource) ([]string, error) {
+	gh := &src.Spec.GitHub
+	if r.WriteBackIssueType == "" || gh.WriteBack == nil || !containsFold(gh.Issues.IssueTypes, r.WriteBackIssueType) {
+		return nil, nil
+	}
+	repos, err := r.Syncer.GitHub.IssueRepositories(ctx, gh.InstallationID, gh.Org)
+	if err != nil {
+		return nil, fmt.Errorf("listing the repositories of %s: %w", gh.Org, err)
+	}
+	var out []string
+	for _, repo := range repos {
+		if containsFold(repo.IssueTypes, r.WriteBackIssueType) && writeBackSelected(gh, repo.Name) {
+			out = append(out, repo.Name)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
+}
+
+// IssueWriter creates the GitHub issue for each approved submission: in the
+// repository the review names, or Repository, of IssueType, from the review's public title and body, with
 // a footer linking to the submission in the staff portal and nothing else
 // about it. It records the issue on the review's status.issue, then
 // annotates the post synced from it with the submission's name, which the
@@ -112,7 +144,7 @@ func (a App) SetVotes(ctx context.Context, installationID int64, projectID, item
 //
 // Creating the issue is safe to retry. Before the first attempt the review
 // gets status.issueRequestedAt; every attempt first looks through the
-// issues created in Repository since then for one an app opened whose
+// issues created in that repository since then for one an app opened whose
 // body ends with the submission's marker, and records that one instead.
 // The listing it reads is up to date as soon as an issue is created,
 // unlike search. Within one process, an issue created is also remembered
@@ -120,7 +152,8 @@ func (a App) SetVotes(ctx context.Context, installationID int64, projectID, item
 type IssueWriter struct {
 	Client client.Client
 	GitHub Writer
-	// Repository is "<org>/<repo>". Its org must have a FeedbackSource.
+	// Repository is "<org>/<repo>", for reviews that name none. Its org
+	// must have a FeedbackSource.
 	Repository string
 	// IssueType is the issue type the issues get.
 	IssueType string
@@ -197,13 +230,28 @@ func (w *IssueWriter) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Res
 		}
 		return ctrl.Result{}, errors.Join(err, perr)
 	}
-	org, repo, ok := strings.Cut(w.Repository, "/")
+	target := cmp.Or(review.Spec.Repository, w.Repository)
+	org, repo, ok := strings.Cut(target, "/")
 	if !ok {
-		return ctrl.Result{}, fmt.Errorf("write-back repository %q isn't <org>/<repo>", w.Repository)
+		return ctrl.Result{}, fmt.Errorf("write-back repository %q isn't <org>/<repo>", target)
 	}
 	var src v1.FeedbackSource
 	if err := w.Client.Get(ctx, client.ObjectKey{Name: strings.ToLower(org)}, &src); err != nil {
 		return ctrl.Result{}, fmt.Errorf("reading the FeedbackSource for %s: %w", org, err)
+	}
+	if review.Spec.Repository != "" {
+		// Admission checked this when staff decided. Check again here, next
+		// to the write, so nothing is ever created in an org that doesn't
+		// opt in.
+		if !writeBackSelected(&src.Spec.GitHub, repo) {
+			writeBacks.WithLabelValues("issue", "failed").Inc()
+			return ctrl.Result{}, fmt.Errorf("the FeedbackSource for %s doesn't let approved submissions' issues be created in %s", org, target)
+		}
+		// Record the names as GitHub has them, however they were typed.
+		org = src.Spec.GitHub.Org
+		if i := slices.IndexFunc(src.Status.WriteBackRepositories, func(r string) bool { return strings.EqualFold(r, repo) }); i >= 0 {
+			repo = src.Status.WriteBackRepositories[i]
+		}
 	}
 	inst := src.Spec.GitHub.InstallationID
 

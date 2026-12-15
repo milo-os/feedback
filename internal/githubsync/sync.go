@@ -90,6 +90,9 @@ type GitHub interface {
 	// ClosingIssues reads the issues each pull request closes through the
 	// installation, in the order of refs.
 	ClosingIssues(ctx context.Context, installationID int64, refs []github.PullRequestRef) ([][]github.IssueRef, error)
+	// IssueRepositories lists the org's public repositories that can be
+	// given issues, through the installation.
+	IssueRepositories(ctx context.Context, installationID int64, org string) ([]github.IssueRepository, error)
 }
 
 // App adapts a github.App to GitHub.
@@ -170,6 +173,11 @@ func (a App) ClosingIssues(ctx context.Context, installationID int64, refs []git
 		return nil, nil
 	}
 	return a.Client(installationID).ClosingIssues(ctx, refs)
+}
+
+// IssueRepositories implements GitHub.
+func (a App) IssueRepositories(ctx context.Context, installationID int64, org string) ([]github.IssueRepository, error) {
+	return a.Client(installationID).IssueRepositories(ctx, org)
 }
 
 // RateLimit implements GitHub.

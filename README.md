@@ -289,8 +289,9 @@ GitHub. Both run on the leader, and the app needs Issues and organization
 Projects write access for them.
 
 - **Approved submissions.** For each `SubmissionReview` approved, it creates
-  an issue in `--write-back-repository` (default
-  `datum-cloud/enhancements`) of type `--write-back-issue-type` (default
+  an issue in the review's `spec.repository`, or in
+  `--write-back-repository` (default `datum-cloud/enhancements`) when it
+  names none, of type `--write-back-issue-type` (default
   `Feedback`), from `publicTitle` and `publicBody` only. The body ends with
   a footer, linking to the submission in the staff portal when
   `--submission-url` is set (`{name}` is the submission's name), and a
@@ -304,6 +305,17 @@ Projects write access for them.
   waits on the other, so a missing Projects permission doesn't hold up
   the submitter. The issue type must be among the source's `issueTypes`, so
   the post syncs.
+- **Choosing the repository.** Staff can approve into any repository a
+  `FeedbackSource` offers. An org opts in with `spec.github.writeBack`
+  (`{}` for every repository it syncs, or `repositories` to narrow them);
+  without it none of the org's can be chosen. Every search sweep lists those
+  that are public, aren't archived, have issues turned on and have the
+  issue type in `status.writeBackRepositories`, which clients offer to
+  staff. It is empty when the source's `issueTypes` don't include the type,
+  since the issue would never become a post. The admission webhook refuses
+  an approval naming any other repository, because a decision can't be
+  changed, and feedback-sync checks the source's spec again before it
+  writes. `--write-back-repository` needs no opt-in.
 - **Never two issues.** Before its first attempt it records
   `status.issueRequestedAt` on the review. Every attempt first lists the
   issues created in the repository since then, newest first, and records
@@ -597,7 +609,7 @@ context.
 | `submissions` | review created, reviewer recorded, Rejected carried out, Approved through write-back to a post |
 | `github-sync` | issue to post through webhook, JetStream and sync; edits; project Status to state and stage; 👍 through the sweep; hiding label, private repository (through webhook and sweep) and repository made private |
 | `github-delivery` | sub-issue work to picked-up; milestone to release, shipped to released; changelog discussion to entry; changelog file Update to entry, through the pull request it links |
-| `write-back` | approval to exactly one issue with only the public text, its post linked, the vote on the project; a lost createIssue answer retried without a second issue (sync logs that it found it) |
+| `write-back` | approval to exactly one issue with only the public text, its post linked, the vote on the project; approval into another repository the source offers, and refusal of one it doesn't; a lost createIssue answer retried without a second issue (sync logs that it found it) |
 | `rate-limit` | 429 after the submission limit (`--submission-window=30s` here) |
 | `attachments` | upload, attach, copy, download and delete through `feedback-uploads` and MinIO, called from inside the cluster |
 | `security` | MoveToSecurity leaves an unrelated report with the target name alone, then moves once it's gone |
