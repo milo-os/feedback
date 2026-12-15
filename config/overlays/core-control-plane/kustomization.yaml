@@ -8,6 +8,9 @@ resources:
 
 components:
   - ../../components/milo-integration
+  # Scans every upload for malware before it is stored. See the component
+  # for what it needs from the cluster.
+  - ../../components/malware-scan
 
 images:
   - name: ghcr.io/milo-os/feedback

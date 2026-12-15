@@ -20,13 +20,14 @@ const (
 	reasonUserBusy    = "user_busy"
 	reasonRateLimited = "rate_limited"
 	reasonDailyBytes  = "daily_bytes"
+	reasonMalware     = "malware"
 )
 
 // codes are the status codes each route answers with.
 var codes = map[string][]int{
 	routeUpload: {
 		http.StatusCreated, http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound,
-		http.StatusRequestEntityTooLarge, http.StatusTooManyRequests, http.StatusServiceUnavailable,
+		http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity, http.StatusTooManyRequests, http.StatusServiceUnavailable,
 	},
 	routeDownload: {
 		http.StatusOK, http.StatusUnauthorized, http.StatusNotFound, http.StatusTooManyRequests, http.StatusServiceUnavailable,
@@ -50,6 +51,7 @@ type Metrics struct {
 	bucketErrors *prometheus.CounterVec
 	inFlight     *prometheus.GaugeVec
 	storedBytes  prometheus.Counter
+	scanErrors   prometheus.Counter
 }
 
 // NewMetrics registers the service's metrics with reg.
@@ -68,7 +70,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}, []string{"route"}),
 		refused: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "feedback_uploads_refused_total",
-			Help: "Requests refused before moving a file: replica_busy (503, every slot on the replica taken), user_busy (429, the user's own slots taken), rate_limited (429) or daily_bytes (429, the user has uploaded as much as one may in a day).",
+			Help: "Requests refused before moving a file: replica_busy (503, every slot on the replica taken), user_busy (429, the user's own slots taken), rate_limited (429), daily_bytes (429, the user has uploaded as much as one may in a day) or malware (422, the scanner recognised the file).",
 		}, []string{"route", "reason"}),
 		bucketErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "feedback_uploads_bucket_errors_total",
@@ -82,8 +84,12 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "feedback_uploads_stored_bytes_total",
 			Help: "Bytes of uploads stored in the bucket. Its rate is how fast the bucket is being filled.",
 		}),
+		scanErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "feedback_uploads_scan_errors_total",
+			Help: "Uploads refused with 503 because the malware scanner couldn't scan them: it was down, still loading its signatures, or too slow.",
+		}),
 	}
-	reg.MustRegister(m.requests, m.duration, m.refused, m.bucketErrors, m.inFlight, m.storedBytes)
+	reg.MustRegister(m.requests, m.duration, m.refused, m.bucketErrors, m.inFlight, m.storedBytes, m.scanErrors)
 	// Start every series at zero, so rates and alerts see the first event.
 	for _, route := range []string{routeUpload, routeDownload} {
 		for _, code := range codes[route] {
@@ -96,6 +102,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	}
 	m.refused.WithLabelValues(routeUpload, reasonRateLimited)
 	m.refused.WithLabelValues(routeUpload, reasonDailyBytes)
+	m.refused.WithLabelValues(routeUpload, reasonMalware)
 	for _, op := range []string{opUpload, opGet, opOpen, opUsage} {
 		m.bucketErrors.WithLabelValues(op)
 	}
@@ -130,6 +137,12 @@ func (m *Metrics) refuse(route, reason string) {
 func (m *Metrics) stored(bytes int) {
 	if m != nil {
 		m.storedBytes.Add(float64(bytes))
+	}
+}
+
+func (m *Metrics) scanError() {
+	if m != nil {
+		m.scanErrors.Inc()
 	}
 }
 

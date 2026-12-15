@@ -19,6 +19,7 @@ import (
 
 	"go.miloapis.com/feedback/internal/attachments"
 	"go.miloapis.com/feedback/internal/ratelimit"
+	"go.miloapis.com/feedback/internal/scan"
 	"go.miloapis.com/feedback/internal/uploads"
 )
 
@@ -30,6 +31,7 @@ type uploadsOptions struct {
 	maxSize          int
 	perMinute        float64
 	burst            int
+	clamd            string
 	dailyBytes       int64
 	maxUploads       int
 	maxDownloads     int
@@ -56,6 +58,7 @@ func newUploadsCommand() *cobra.Command {
 	f.IntVar(&o.maxSize, "attachment-max-size", attachments.DefaultMaxSize, "Largest file accepted, in bytes.")
 	f.Float64Var(&o.perMinute, "uploads-per-minute", 2, "Uploads a user may make per minute, on average; 0 disables the limit.")
 	f.IntVar(&o.burst, "uploads-burst", 10, "Uploads a user may make at once.")
+	f.StringVar(&o.clamd, "clamd-address", "", "ClamAV daemon that scans each upload before it is stored: tcp://HOST:PORT or unix:///PATH. A file it recognises is refused with 422, and while it can't be reached uploads are refused with 503. Empty doesn't scan.")
 	f.Int64Var(&o.dailyBytes, "upload-bytes-per-day", 200<<20, "Bytes a user may upload in a day, across every file; more get 429. It is read from the bucket, so it holds across replicas. 0 disables the cap.")
 	f.IntVar(&o.maxUploads, "max-concurrent-uploads", uploads.DefaultMaxUploads, "Uploads one replica handles at once; more get 503 with Retry-After. Each can hold up to twice --attachment-max-size, plus about 16 MiB of bucket client buffers, so lower this if you raise that. 0 disables the cap.")
 	f.IntVar(&o.maxDownloads, "max-concurrent-downloads", uploads.DefaultMaxDownloads, "Downloads one replica streams at once; more get 503 with Retry-After. 0 disables the cap.")
@@ -105,6 +108,15 @@ func runUploads(ctx context.Context, o uploadsOptions) error {
 		Uploads:    uploads.NewSlots(o.maxUploads), Downloads: uploads.NewSlots(o.maxDownloads),
 		UploadsPerUser:   uploads.NewUserSlots(o.maxUserUploads),
 		DownloadsPerUser: uploads.NewUserSlots(o.maxUserDownloads),
+	}
+	if o.clamd != "" {
+		// Assigned only when set: a nil *scan.Clamd in the interface would
+		// not be a nil Scanner.
+		clamd, err := scan.NewClamd(o.clamd)
+		if err != nil {
+			return err
+		}
+		s.Scanner = clamd
 	}
 	servers := []*http.Server{}
 	if o.metricsAddr != "0" {

@@ -5,11 +5,14 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +31,7 @@ import (
 	"go.miloapis.com/feedback/internal/attachments"
 	"go.miloapis.com/feedback/internal/attachments/attachmentstest"
 	"go.miloapis.com/feedback/internal/identity"
+	"go.miloapis.com/feedback/internal/scan"
 	v1 "go.miloapis.com/feedback/pkg/apis/feedback/v1alpha1"
 )
 
@@ -540,4 +544,94 @@ func (c *readCounter) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.n += n
 	return n, err
+}
+
+// fakeScanner finds malware in files that contain "virus" and can't scan
+// files that contain "unscannable".
+type fakeScanner struct{ scanned [][]byte }
+
+func (f *fakeScanner) Scan(_ context.Context, data []byte) (scan.Verdict, error) {
+	f.scanned = append(f.scanned, bytes.Clone(data))
+	switch {
+	case bytes.Contains(data, []byte("unscannable")):
+		return scan.Verdict{}, errors.New("clamd is loading its signatures")
+	case bytes.Contains(data, []byte("virus")):
+		return scan.Verdict{Infected: true, Signature: "Test.Virus"}, nil
+	}
+	return scan.Verdict{}, nil
+}
+
+func TestMalwareScan(t *testing.T) {
+	dir := t.TempDir()
+	s, h := newServerAt(t, "file://"+dir, 1024)
+	scanner := &fakeScanner{}
+	s.Scanner = scanner
+	upload := func(body string) *httptest.ResponseRecorder {
+		return do(h, http.MethodPost, "/users/u1/uploads/submissions?name=a.txt", "ada", "text/plain", []byte(body))
+	}
+	// stored counts the files in the bucket.
+	stored := func() int {
+		n := 0
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() && !strings.HasSuffix(path, ".attrs") {
+				n++
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// A clean file is scanned whole, then stored.
+	rec := upload("a clean log line")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("clean: %d %s", rec.Code, rec.Body)
+	}
+	if len(scanner.scanned) != 1 || string(scanner.scanned[0]) != "a clean log line" {
+		t.Errorf("scanned %q, want the file", scanner.scanned)
+	}
+	before := stored()
+	if before != 1 {
+		t.Fatalf("%d files in the bucket after one upload, want 1", before)
+	}
+
+	// A file the scanner recognises is refused and not stored. The reply
+	// doesn't name what was found.
+	rec = upload("this has a virus in it")
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "looks like malware") {
+		t.Errorf("infected: %d %s, want 422", rec.Code, rec.Body)
+	}
+	if strings.Contains(rec.Body.String(), "Test.Virus") {
+		t.Errorf("the reply names the signature: %s", rec.Body)
+	}
+	// A file that couldn't be scanned isn't stored either: try again.
+	rec = upload("unscannable right now")
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+		t.Errorf("unscanned: %d %s (Retry-After %q), want 503 with Retry-After", rec.Code, rec.Body, rec.Header().Get("Retry-After"))
+	}
+	if got := stored(); got != before {
+		t.Errorf("%d files in the bucket after two refused files, want %d", got, before)
+	}
+	if got := testutil.ToFloat64(s.Metrics.refused.WithLabelValues(routeUpload, reasonMalware)); got != 1 {
+		t.Errorf("refused{malware} = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(s.Metrics.scanErrors); got != 1 {
+		t.Errorf("scan errors = %v, want 1", got)
+	}
+
+	// A file of the wrong type is turned away before it reaches the scanner.
+	n := len(scanner.scanned)
+	if rec := do(h, http.MethodPost, "/users/u1/uploads/submissions?name=a.html", "ada", "text/html", []byte("<p>virus</p>")); rec.Code != http.StatusBadRequest {
+		t.Errorf("wrong type: %d %s", rec.Code, rec.Body)
+	}
+	if len(scanner.scanned) != n {
+		t.Error("a file of a refused type was scanned")
+	}
+
+	// Security report uploads are scanned too.
+	if rec := do(h, http.MethodPost, "/users/u1/uploads/securityreports?name=poc.txt", "ada", "text/plain", []byte("a virus as proof")); rec.Code != http.StatusUnprocessableEntity {
+		t.Errorf("security report upload: %d %s, want 422", rec.Code, rec.Body)
+	}
 }
