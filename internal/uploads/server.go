@@ -83,9 +83,26 @@ type Server struct {
 	// transfers on this replica, below Uploads and Downloads, so slow
 	// requests from one user can't keep everyone else busy. Nil doesn't cap.
 	UploadsPerUser, DownloadsPerUser *UserSlots
+	// DailyBytes is how many bytes one user may upload in UsageWindow. The
+	// rate limit bounds how often a user uploads; this bounds how much, so an
+	// account can't fill the bucket a file at a time. Zero doesn't cap.
+	DailyBytes int64
+	// Now is the clock for DailyBytes; tests replace it. Nil is time.Now.
+	Now func() time.Time
 	// Metrics records requests, refusals and bucket errors. Nil doesn't
 	// record.
 	Metrics *Metrics
+}
+
+// UsageWindow is the period DailyBytes covers. It can't be longer than the
+// day the bucket keeps every upload for, which is what the count reads.
+const UsageWindow = 24 * time.Hour
+
+// overDailyBytes answers an upload that would take the user past DailyBytes.
+func (s *Server) overDailyBytes(w http.ResponseWriter) {
+	s.Metrics.refuse(routeUpload, reasonDailyBytes)
+	fail(w, http.StatusTooManyRequests, fmt.Sprintf(
+		"you've sent the most files allowed in a day (%d MiB); try again tomorrow", s.DailyBytes>>20))
 }
 
 // Default transfer caps, for the 256Mi container limit in
@@ -349,6 +366,30 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusTooManyRequests, "too many uploads; try again shortly")
 		return
 	}
+	// What the user has already sent today, read once: before the body, so
+	// someone at the cap is refused without sending the file, and again with
+	// the file's size once it is known. Two uploads at once can both pass and
+	// overshoot by a file or two, which the per-user slots bound.
+	var used int64
+	if s.DailyBytes > 0 {
+		now := time.Now
+		if s.Now != nil {
+			now = s.Now
+		}
+		var err error
+		if used, err = s.Files.UploadedSince(r.Context(), user, now().Add(-UsageWindow)); err != nil {
+			// Not knowing is not a reason to let an unbounded amount in.
+			s.Metrics.bucketError(opUsage)
+			log.FromContext(r.Context()).Error(err, "Adding up a user's uploads failed")
+			w.Header().Set("Retry-After", strconv.Itoa(int(RetryAfter.Seconds())))
+			fail(w, http.StatusServiceUnavailable, "try again")
+			return
+		}
+		if used >= s.DailyBytes || (r.ContentLength > 0 && used+r.ContentLength > s.DailyBytes) {
+			s.overDailyBytes(w)
+			return
+		}
+	}
 	size := maxSize
 	if r.ContentLength >= 0 {
 		size = r.ContentLength
@@ -378,6 +419,10 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, msg)
 		return
 	}
+	if s.DailyBytes > 0 && used+int64(len(data)) > s.DailyBytes {
+		s.overDailyBytes(w)
+		return
+	}
 	ref, sum, err := s.Files.Upload(ctx, purpose, user, name, contentType, data)
 	if err != nil {
 		s.Metrics.bucketError(opUpload)
@@ -385,6 +430,7 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusServiceUnavailable, "storing the file failed; try again")
 		return
 	}
+	s.Metrics.stored(len(data))
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(Uploaded{UploadRef: ref, Name: name, ContentType: contentType, SHA256: sum})
