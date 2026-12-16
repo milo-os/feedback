@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"archive/zip"
 	"bufio"
 	"bytes"
 	"context"
@@ -238,6 +239,32 @@ func TestRealClamd(t *testing.T) {
 		t.Errorf("10 MiB of text: %+v, %v; want clean", v, err)
 	}
 	t.Logf("scanned %d bytes in %v", len(big), time.Since(start))
+	// A small file can unpack to far more than clamd will look through. It
+	// must be reported, not passed as clean: clamd.conf sets AlertExceedsMax
+	// and keeps MaxFileSize equal to MaxScanSize for this.
+	packed := func(size int) []byte {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		f, err := zw.Create("big.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write(bytes.Repeat([]byte("A"), size)); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	over := packed(100 << 20)
+	if v, err := c.Scan(ctx, over); err != nil || !v.Infected || !strings.Contains(v.Signature, "Limits.Exceeded") {
+		t.Errorf("a %d byte zip of a 100 MiB file: %+v, %v; want it reported as past the limits", len(over), v, err)
+	}
+	// One that unpacks to less than the limit is looked through and passed.
+	if v, err := c.Scan(ctx, packed(20<<20)); err != nil || v.Infected {
+		t.Errorf("a zip of a 20 MiB file: %+v, %v; want clean", v, err)
+	}
 	// Past clamd's StreamMaxLength the file isn't scanned, and that is an error.
 	if v, err := c.Scan(ctx, bytes.Repeat([]byte("x"), 20<<20)); err == nil {
 		t.Errorf("20 MiB: %+v, nil; want clamd's size limit error", v)
