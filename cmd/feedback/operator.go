@@ -44,6 +44,7 @@ type operatorOptions struct {
 	submissionLimit         int
 	submissionWindow        time.Duration
 	attachmentsBucket       string
+	attachmentRetention     time.Duration
 }
 
 func newOperatorCommand() *cobra.Command {
@@ -68,6 +69,7 @@ func newOperatorCommand() *cobra.Command {
 	f.IntVar(&o.submissionLimit, "submission-limit", 5, "Submissions a user may send per --submission-window; 0 disables the limit.")
 	f.DurationVar(&o.submissionWindow, "submission-window", 10*time.Minute, "Window for --submission-limit.")
 	f.StringVar(&o.attachmentsBucket, "attachments-bucket", "", "Bucket URL for attachments, shared with feedback-uploads. Empty refuses attachments.")
+	f.DurationVar(&o.attachmentRetention, "attachment-retention", controller.DefaultAttachmentRetention, "How long a submission keeps its attachments after its decision; then the operator deletes them and the submission stays. 0 keeps them until the submission is deleted.")
 	goFlags := flag.NewFlagSet("zap", flag.ExitOnError)
 	zapOpts.BindFlags(goFlags)
 	f.AddGoFlagSet(goFlags)
@@ -123,7 +125,7 @@ func runOperator(o operatorOptions) error {
 	if err != nil {
 		return fmt.Errorf("creating Milo user client: %w", err)
 	}
-	if err := controller.Setup(ctx, mgr, controller.Options{Users: users, Files: files}); err != nil {
+	if err := controller.Setup(ctx, mgr, controller.Options{Users: users, Files: files, Retention: o.attachmentRetention}); err != nil {
 		return fmt.Errorf("setting up controllers: %w", err)
 	}
 

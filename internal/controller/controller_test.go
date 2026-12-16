@@ -84,7 +84,7 @@ func start(t *testing.T, now *clock, files ...*attachments.Store) client.Client 
 	if err := index.Add(ctx, mgr); err != nil {
 		t.Fatal(err)
 	}
-	o := Options{Users: fakeUsers{}, Now: now.Now}
+	o := Options{Users: fakeUsers{}, Now: now.Now, Retention: DefaultAttachmentRetention}
 	if len(files) > 0 {
 		o.Files = files[0]
 	}
@@ -939,4 +939,181 @@ func TestMovedFrom(t *testing.T) {
 		&v1.Submission{ObjectMeta: metav1.ObjectMeta{Name: ""}, Spec: v1.SubmissionSpec{UserRef: v1.UserReference{Name: "u1"}}}) {
 		t.Error("a submission without a UID matched a report without annotations")
 	}
+}
+
+func TestAttachmentRetention(t *testing.T) {
+	ctx := context.Background()
+	files, err := attachments.Open(ctx, "mem://")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start0 := time.Now()
+	now := &clock{now: start0}
+	c := start(t, now, files) // keeps attachments for DefaultAttachmentRetention
+
+	submit := func(name string) (*v1.Submission, string) {
+		t.Helper()
+		ref, _, err := files.Upload(ctx, attachments.Submission, "u1", "shot.txt", "text/plain", []byte("private"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub := &v1.Submission{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: v1.SubmissionSpec{UserRef: v1.UserReference{Name: "u1"}, Kind: v1.SubmissionKindBug, Title: "t", Body: "b",
+				Attachments: []v1.AttachmentReference{{UploadRef: ref}}},
+		}
+		if err := c.Create(ctx, sub); err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, name+" copied", func() error {
+			_, err := files.Get(ctx, attachments.Submission, name, "", ref)
+			return err
+		})
+		return sub, ref
+	}
+	// decide sets a decision and waits for it to be carried out.
+	decide := func(name string, spec v1.SubmissionReviewSpec) {
+		t.Helper()
+		eventually(t, "deciding "+name, func() error {
+			var r v1.SubmissionReview
+			if err := c.Get(ctx, types.NamespacedName{Name: name}, &r); err != nil {
+				return err
+			}
+			r.Spec = spec
+			return c.Update(ctx, &r)
+		})
+		eventually(t, name+" applied", func() error {
+			var r v1.SubmissionReview
+			if err := c.Get(ctx, types.NamespacedName{Name: name}, &r); err != nil {
+				return err
+			}
+			if !r.Status.Applied {
+				return errorf("not applied")
+			}
+			return nil
+		})
+	}
+	// poke makes the reconcilers look at a submission again, as the requeue
+	// would once the real clock got there.
+	poke := func(name string) {
+		t.Helper()
+		eventually(t, "poking "+name, func() error {
+			var s v1.Submission
+			if err := c.Get(ctx, types.NamespacedName{Name: name}, &s); err != nil {
+				return err
+			}
+			if s.Annotations == nil {
+				s.Annotations = map[string]string{}
+			}
+			s.Annotations["test/poke"] = fmt.Sprint(time.Now().UnixNano())
+			return c.Update(ctx, &s)
+		})
+	}
+	kept := func(name, ref string) error {
+		if _, err := files.Get(ctx, attachments.Submission, name, "", ref); err != nil {
+			return errorf("the file is gone: " + err.Error())
+		}
+		var s v1.Submission
+		if err := c.Get(ctx, types.NamespacedName{Name: name}, &s); err != nil {
+			return err
+		}
+		if s.Status.AttachmentsDeletedAt != nil {
+			return errorf("marked as deleted")
+		}
+		return nil
+	}
+	// stays checks that the files are still there a little later, since
+	// nothing announces that a reconciler chose to do nothing.
+	stays := func(name, ref string) {
+		t.Helper()
+		poke(name)
+		time.Sleep(time.Second)
+		if err := kept(name, ref); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+
+	rejected, rejectedRef := submit("sub-rejected")
+	waiting, waitingRef := submit("sub-waiting")
+	decide(rejected.Name, v1.SubmissionReviewSpec{Decision: v1.ReviewDecisionRejected, Reason: "Spam"})
+
+	// Decided, but not long ago.
+	stays(rejected.Name, rejectedRef)
+	now.Set(start0.Add(DefaultAttachmentRetention - time.Hour))
+	stays(rejected.Name, rejectedRef)
+
+	// Past the retention period, the files go and the submission stays.
+	gone := start0.Add(DefaultAttachmentRetention + time.Hour)
+	now.Set(gone)
+	poke(rejected.Name)
+	eventually(t, "sub-rejected's attachments deleted", func() error {
+		if _, err := files.Get(ctx, attachments.Submission, rejected.Name, "", rejectedRef); !errors.Is(err, attachments.ErrNotFound) {
+			return errorf(fmt.Sprintf("the file is still there (%v)", err))
+		}
+		var s v1.Submission
+		if err := c.Get(ctx, types.NamespacedName{Name: rejected.Name}, &s); err != nil {
+			return err
+		}
+		if s.Status.AttachmentsDeletedAt == nil || !s.Status.AttachmentsDeletedAt.Time.Equal(gone.Truncate(time.Second)) {
+			return errorf(fmt.Sprintf("attachmentsDeletedAt = %v, want %v", s.Status.AttachmentsDeletedAt, gone))
+		}
+		if s.Status.Phase != v1.SubmissionPhaseRejected || s.Status.Reason != "Spam" || len(s.Spec.Attachments) != 1 {
+			return errorf(fmt.Sprintf("the submission changed: %+v", s.Status))
+		}
+		return nil
+	})
+
+	// One that was never decided keeps its files, however old.
+	stays(waiting.Name, waitingRef)
+
+	// A decision's own time is what counts, when the review has one.
+	old, oldRef := submit("sub-decided-long-ago")
+	longAgo := metav1.NewTime(gone.Add(-DefaultAttachmentRetention - time.Minute))
+	decide(old.Name, v1.SubmissionReviewSpec{Decision: v1.ReviewDecisionRejected, Reason: "Old", ReviewedAt: &longAgo})
+	eventually(t, "sub-decided-long-ago's attachments deleted", func() error {
+		if _, err := files.Get(ctx, attachments.Submission, old.Name, "", oldRef); !errors.Is(err, attachments.ErrNotFound) {
+			return errorf("the file is still there")
+		}
+		return nil
+	})
+	recent, recentRef := submit("sub-decided-recently")
+	lately := metav1.NewTime(gone.Add(-time.Hour))
+	decide(recent.Name, v1.SubmissionReviewSpec{Decision: v1.ReviewDecisionRejected, Reason: "New", ReviewedAt: &lately})
+	stays(recent.Name, recentRef)
+
+	// An approval that hasn't been carried out keeps its files, however long
+	// ago it was decided: staff may still need them to sort it out.
+	stuck, stuckRef := submit("sub-approved-no-issue")
+	eventually(t, "deciding sub-approved-no-issue", func() error {
+		var r v1.SubmissionReview
+		if err := c.Get(ctx, types.NamespacedName{Name: stuck.Name}, &r); err != nil {
+			return err
+		}
+		r.Spec = v1.SubmissionReviewSpec{Decision: v1.ReviewDecisionApproved, PublicTitle: "T", PublicBody: "B", ReviewedAt: &longAgo}
+		return c.Update(ctx, &r)
+	})
+	eventually(t, "sub-approved-no-issue waiting for its post", func() error {
+		var r v1.SubmissionReview
+		if err := c.Get(ctx, types.NamespacedName{Name: stuck.Name}, &r); err != nil {
+			return err
+		}
+		if meta.FindStatusCondition(r.Status.Conditions, ConditionApplied) == nil || r.Status.Applied {
+			return errorf("not waiting yet")
+		}
+		return nil
+	})
+	stays(stuck.Name, stuckRef)
+
+	// Afterwards the submission still reconciles and can be deleted: nothing
+	// tries to copy its files again.
+	poke(rejected.Name)
+	if err := c.Delete(ctx, rejected); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "sub-rejected deleted", func() error {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(rejected), &v1.Submission{}); !apierrors.IsNotFound(err) {
+			return errorf("still there")
+		}
+		return nil
+	})
 }

@@ -166,6 +166,13 @@ spec:
               SubmissionStatus is written by the operator from the SubmissionReview, and
               is all the submitter learns about the review.
             properties:
+              attachmentsDeletedAt:
+                description: |-
+                  AttachmentsDeletedAt is when the operator deleted the submission's
+                  attachments, a set time after its decision. spec.attachments still
+                  lists what they were, and none of them can be downloaded any more.
+                format: date-time
+                type: string
               phase:
                 description: SubmissionPhase is where a submission is in review.
                 enum:
