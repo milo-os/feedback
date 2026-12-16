@@ -53,6 +53,7 @@ import (
 	"go.miloapis.com/feedback/internal/attachments"
 	"go.miloapis.com/feedback/internal/identity"
 	"go.miloapis.com/feedback/internal/ratelimit"
+	"go.miloapis.com/feedback/internal/scan"
 	v1 "go.miloapis.com/feedback/pkg/apis/feedback/v1alpha1"
 )
 
@@ -89,6 +90,9 @@ type Server struct {
 	DailyBytes int64
 	// Now is the clock for DailyBytes; tests replace it. Nil is time.Now.
 	Now func() time.Time
+	// Scanner checks each upload for malware before it is stored, so staff
+	// never download a file it recognised. Nil doesn't scan.
+	Scanner scan.Scanner
 	// Metrics records requests, refusals and bucket errors. Nil doesn't
 	// record.
 	Metrics *Metrics
@@ -422,6 +426,24 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 	if s.DailyBytes > 0 && used+int64(len(data)) > s.DailyBytes {
 		s.overDailyBytes(w)
 		return
+	}
+	if s.Scanner != nil {
+		verdict, err := s.Scanner.Scan(ctx, data)
+		if err != nil {
+			// Not scanned says nothing about the file, so it isn't stored.
+			s.Metrics.scanError()
+			log.FromContext(ctx).Error(err, "Scanning an upload failed")
+			w.Header().Set("Retry-After", strconv.Itoa(int(RetryAfter.Seconds())))
+			fail(w, http.StatusServiceUnavailable, "checking the file failed; try again")
+			return
+		}
+		if verdict.Infected {
+			s.Metrics.refuse(routeUpload, reasonMalware)
+			// Who and what was found, never the file or its name.
+			log.FromContext(ctx).Info("Refused an upload the scanner recognised", "user", user, "signature", verdict.Signature, "resource", resource)
+			fail(w, http.StatusUnprocessableEntity, "the file looks like malware, so it wasn't accepted")
+			return
+		}
 	}
 	ref, sum, err := s.Files.Upload(ctx, purpose, user, name, contentType, data)
 	if err != nil {
