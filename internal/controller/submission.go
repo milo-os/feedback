@@ -9,6 +9,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -17,6 +18,7 @@ import (
 
 	"go.miloapis.com/feedback/internal/attachments"
 	"go.miloapis.com/feedback/internal/index"
+	"go.miloapis.com/feedback/internal/triage"
 	v1 "go.miloapis.com/feedback/pkg/apis/feedback/v1alpha1"
 )
 
@@ -59,11 +61,33 @@ func (r *SubmissionReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err := r.Create(ctx, review); err != nil && !apierrors.IsAlreadyExists(err) {
 		return ctrl.Result{}, err
 	}
+	if err := r.triage(ctx, &sub); err != nil {
+		return ctrl.Result{}, err
+	}
 	if sub.Status.Phase == "" {
 		sub.Status.Phase = v1.SubmissionPhasePendingReview
 		return ctrl.Result{}, r.Status().Update(ctx, &sub)
 	}
 	return ctrl.Result{}, nil
+}
+
+// triage runs the security check on a submission and records the result on
+// its review, once. It comes before anything else looks at the submission:
+// status.triage being set is what tells every other reader that the check
+// has run, and likelySecurityIssue what it found.
+func (r *SubmissionReconciler) triage(ctx context.Context, sub *v1.Submission) error {
+	var review v1.SubmissionReview
+	if err := r.Get(ctx, client.ObjectKeyFromObject(sub), &review); err != nil {
+		// The cache hasn't seen the review yet; its arrival requeues this.
+		return client.IgnoreNotFound(err)
+	}
+	if review.Status.Triage != nil {
+		return nil
+	}
+	review.Status.Triage = &v1.SubmissionTriage{
+		LikelySecurityIssue: triage.LikelySecurityIssue(sub.Spec.Title, sub.Spec.Body),
+	}
+	return r.Status().Update(ctx, &review)
 }
 
 // keepAttachments copies obj's attachments under it and adds
@@ -103,7 +127,10 @@ func keepAttachments(ctx context.Context, c client.Client, files *attachments.St
 
 // SetupWithManager registers the reconciler.
 func (r *SubmissionReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).Named("submission").For(&v1.Submission{}).Complete(r)
+	// Owning the review requeues the submission when its review appears in
+	// the cache, so triage runs on it.
+	return ctrl.NewControllerManagedBy(mgr).Named("submission").For(&v1.Submission{}).
+		Owns(&v1.SubmissionReview{}, builder.MatchEveryOwner).Complete(r)
 }
 
 // ReviewReconciler carries out staff decisions on SubmissionReviews:

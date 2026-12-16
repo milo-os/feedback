@@ -220,7 +220,11 @@ type SubmissionReviewStatus struct {
 	// submission. Only feedback-sync writes it.
 	// +optional
 	Issue *SubmissionIssue `json:"issue,omitempty"`
-	// Triage is advisory.
+	// Triage is advisory. The operator sets it once its security check has
+	// run on the submission, so a review without it hasn't been checked:
+	// until it is set, and while likelySecurityIssue is, the submission's
+	// text and attachments must not be sent to the AI gateway, an AI
+	// assistant or any other outside service.
 	// +optional
 	Triage *SubmissionTriage `json:"triage,omitempty"`
 	// +optional
