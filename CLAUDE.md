@@ -56,6 +56,15 @@ datum-cloud/enhancements#943.
   into the general form, including similar-posts search queries, is audited at
   `Metadata` only.
 
+## The datumctl plugin
+
+`cmd/milo-feedback` is the `datumctl feedback` plugin, modelled on
+`milo-os/billing`'s `cmd/milo-billing`. It is a separate Go module (the root
+`go build ./...` and `task test` skip it), calls Milo in the user's own
+context with raw REST and this repo's API types, and prints summaries, not API
+objects. Every command needs help text, an example and a test against the
+fake in `fake_test.go`; `TestCommandTree` lists the commands and flags.
+
 ## Commands
 
 ```bash
