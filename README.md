@@ -14,6 +14,7 @@ webhooks, `feedback sync` turns public GitHub issues into posts, and
 - Design: [Platform Feedback: Architecture](https://github.com/datum-cloud/enhancements/pull/925)
 - Tracking: [datum-cloud/enhancements#889](https://github.com/datum-cloud/enhancements/issues/889),
   service and API epic [#943](https://github.com/datum-cloud/enhancements/issues/943)
+- Building a client: [datum.net](docs/website.md)
 
 ## Status
 
