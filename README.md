@@ -25,8 +25,8 @@ syncs posts from GitHub issues, releases from milestones and changelog
 entries from discussions, on a periodic sweep and from webhooks that
 `feedback-webhook` queues, and with `--write-back` creates the issues for
 approved submissions and writes vote totals to the project. The rest of
-triage (after its security check), notifications and digests are tracked as
-sub-issues of the epics.
+triage (after its security check) and sending the digest email are tracked
+as sub-issues of the epics.
 
 | Resource | Who writes it | Who reads it |
 | --- | --- | --- |
@@ -85,7 +85,8 @@ decided on a `SubmissionReview`.
   - `Rejected` copies the reason to the submission.
   - `Merged` has the submitter follow (`reason: merged`) and vote on the post.
   - `Approved` waits until feedback-sync creates the GitHub issue and syncs a post annotated `feedback.miloapis.com/submission: <name>`. It then links the submission to that post and has the submitter follow (`reason: submitted`) and vote.
-  - The `Applied` condition and `status.applied` record when the decision has been fully carried out.
+  - **Telling the submitter.** Once the decision is carried out, one line is added to the submitter's `FeedbackDigest`: `approved` with the post their feedback became, `merged` with the post it was merged into, or `rejected` with the submission, whose status has the reason. It is dated `reviewedAt`. An approval is only told once its post exists. `MoveToSecurity` adds nothing, and neither does anything for a user with `digestEmails: false`. A line for a post replaces an earlier line for that post, as delivery events do.
+  - The `Applied` condition and `status.applied` record when the decision has been fully carried out. The line is queued just before, and a review that is already applied is never looked at again, so a restart or a retry doesn't tell anyone twice, and decisions made before this was added aren't announced.
 
 ## GitHub sync
 
@@ -644,7 +645,7 @@ context.
 | `votes` | owner webhook, `<post>.<user>` names, owner filtering, follows, vote totals, post named in delete audit events |
 | `hidden-posts` | hidden posts invisible to users, visible to staff, no votes on them |
 | `merge-chain` | votes moved along merge chains; a hidden target keeps them, with a condition and no hot loop |
-| `submissions` | review created, reviewer recorded, Rejected carried out, Approved through write-back to a post |
+| `submissions` | review created, reviewer recorded, Rejected carried out, Approved through write-back to a post, each outcome queued in the submitter's digest |
 | `github-sync` | issue to post through webhook, JetStream and sync; edits; project Status to state and stage; 👍 through the sweep; hiding label, private repository (through webhook and sweep) and repository made private |
 | `github-delivery` | sub-issue work to picked-up; milestone to release, shipped to released; changelog discussion to entry; changelog file Update to entry, through the pull request it links |
 | `write-back` | approval to exactly one issue with only the public text, its post linked, the vote on the project; approval into another repository the source offers, and refusal of one it doesn't; a lost createIssue answer retried without a second issue (sync logs that it found it) |
@@ -655,8 +656,8 @@ context.
 
 Not covered: real GitHub (the fake models what our queries ask for; see
 `test/fakegithub/doc.go` for what it doesn't), Milo IAM, activity and
-search (their services don't run in test-infra), notifications and
-digests.
+search (their services don't run in test-infra), and sending the
+digest (nothing sends it yet).
 
 ### Running the operator by hand
 
