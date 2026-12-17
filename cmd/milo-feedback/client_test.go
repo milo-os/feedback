@@ -363,7 +363,7 @@ func TestWhoAmIFailures(t *testing.T) {
 	}
 }
 
-func TestPostNameAndSimilarQuery(t *testing.T) {
+func TestPostName(t *testing.T) {
 	for arg, want := range map[string]string{
 		"datum-cloud.enhancements.913":                               "datum-cloud.enhancements.913",
 		" Datum-Cloud.Enhancements.913 ":                             "datum-cloud.enhancements.913",
@@ -376,9 +376,5 @@ func TestPostNameAndSimilarQuery(t *testing.T) {
 		if got := postName(arg); got != want {
 			t.Errorf("postName(%q) = %q, want %q", arg, got, want)
 		}
-	}
-	long := strings.Repeat("é", 300)
-	if got := similarQuery("  A   title ", long); got != "A title "+strings.Repeat("é", 200) {
-		t.Errorf("similarQuery() = %q", got)
 	}
 }

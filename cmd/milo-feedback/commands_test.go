@@ -214,8 +214,8 @@ func TestSubmit(t *testing.T) {
 		if !slices.Equal(f.uploads, []string{"submissions err.log text/plain 5", "submissions shot.png image/png 12"}) {
 			t.Errorf("uploads = %v", f.uploads)
 		}
-		// The title and the start of the body are what is searched for.
-		if !slices.Equal(f.queries, []string{"Region choice Let me pick."}) {
+		// The keywords of the title and the body are what is searched for.
+		if !slices.Equal(f.queries, []string{"region choice pick"}) {
 			t.Errorf("queries = %v", f.queries)
 		}
 	})
@@ -223,7 +223,7 @@ func TestSubmit(t *testing.T) {
 	t.Run("at a terminal, a similar post can be voted for instead", func(t *testing.T) {
 		f := roadmap()
 		f.searchHits = []string{wildcard, bareMet}
-		r := run(t, f, typed("7\n1\n"), "submit", "--title", "Wildcards", "--body", "Please.")
+		r := run(t, f, typed("7\n1\n"), "submit", "--title", "Wildcard hostnames", "--body", "On bare metal infrastructure.")
 		if r.err != nil {
 			t.Fatal(r.err)
 		}
@@ -258,7 +258,7 @@ func TestSubmit(t *testing.T) {
 	t.Run("with no terminal, similar posts stop it unless --yes", func(t *testing.T) {
 		f := roadmap()
 		f.searchHits = []string{wildcard, bareMet}
-		r := run(t, f, nil, "submit", "--title", "Wildcards", "--body-file", "-")
+		r := run(t, f, nil, "submit", "--title", "Wildcard hostnames on bare metal infrastructure", "--body-file", "-")
 		if !r.usage() || len(f.submissions) != 0 {
 			t.Fatalf("err %v, submissions %d; want a usage error and nothing sent", r.err, len(f.submissions))
 		}
@@ -278,7 +278,9 @@ func TestSubmit(t *testing.T) {
 	})
 
 	// similar is a roadmap whose search finds a closed post, a shipped one
-	// and four open ones, in that order of relevance.
+	// and four open ones, in that order of relevance. everything is a draft
+	// they are all about.
+	const everything = "A closed idea, a shipped idea, bare metal infrastructure, health probes and a fourth open idea."
 	similar := func() *fakeAPI {
 		f := roadmap()
 		f.posts = append(f.posts,
@@ -292,7 +294,7 @@ func TestSubmit(t *testing.T) {
 
 	t.Run("closed posts are left out, shipped ones can't be voted for, and three are shown", func(t *testing.T) {
 		f := similar()
-		r := run(t, f, typed("3\n2\n"), "submit", "--title", "Wildcards", "--body", "Please.")
+		r := run(t, f, typed("3\n2\n"), "submit", "--title", "Wildcard hostnames", "--body", everything)
 		if r.err != nil {
 			t.Fatal(r.err)
 		}
@@ -306,7 +308,7 @@ func TestSubmit(t *testing.T) {
 			t.Errorf("submissions %d, votes %v; want none sent and a vote for the second post", len(f.submissions), f.votes)
 		}
 
-		r = run(t, similar(), nil, "submit", "--title", "Wildcards", "--body", "Please.")
+		r = run(t, similar(), nil, "submit", "--title", "Wildcard hostnames", "--body", everything)
 		if !r.usage() {
 			t.Fatalf("err = %v, want a usage error", r.err)
 		}
@@ -321,7 +323,7 @@ func TestSubmit(t *testing.T) {
 	t.Run("when only shipped posts are similar, there is nothing to vote for", func(t *testing.T) {
 		f := similar()
 		f.searchHits = []string{"x.y.1", "x.y.2"}
-		r := run(t, f, typed("1\n"), "submit", "--title", "Wildcards", "--body", "Please.")
+		r := run(t, f, typed("1\n"), "submit", "--title", "Wildcards", "--body", everything)
 		if r.err != nil || len(f.submissions) != 1 || len(f.votes) != 0 {
 			t.Errorf("err %v, submissions %d, votes %v; want it sent", r.err, len(f.submissions), f.votes)
 		}
@@ -332,13 +334,13 @@ func TestSubmit(t *testing.T) {
 
 		f = similar()
 		f.searchHits = []string{"x.y.1", "x.y.2"}
-		if r := run(t, f, typed(""), "submit", "--title", "Wildcards", "--body", "Please."); r.err == nil || len(f.submissions) != 0 {
+		if r := run(t, f, typed(""), "submit", "--title", "Wildcards", "--body", everything); r.err == nil || len(f.submissions) != 0 {
 			t.Errorf("no answer: err %v, submissions %d; want nothing sent", r.err, len(f.submissions))
 		}
 
 		f = similar()
 		f.searchHits = []string{"x.y.1", "x.y.2"}
-		r = run(t, f, nil, "submit", "--title", "Wildcards", "--body", "Please.")
+		r = run(t, f, nil, "submit", "--title", "Wildcards", "--body", everything)
 		if want := "1 similar post has already shipped:\n  x.y.2  Shipped idea\npass --yes to send yours anyway"; !r.usage() || r.err.Error() != want || len(f.submissions) != 0 {
 			t.Errorf("error:\n%v\nwant:\n%s", r.err, want)
 		}
@@ -347,15 +349,34 @@ func TestSubmit(t *testing.T) {
 	t.Run("when only closed posts are similar, it is sent", func(t *testing.T) {
 		f := similar()
 		f.searchHits = []string{"x.y.1"}
-		if r := run(t, f, nil, "submit", "--title", "Wildcards", "--body", "Please."); r.err != nil || len(f.submissions) != 1 {
+		if r := run(t, f, nil, "submit", "--title", "Wildcards", "--body", everything); r.err != nil || len(f.submissions) != 1 {
 			t.Errorf("err %v, submissions %d", r.err, len(f.submissions))
+		}
+	})
+
+	t.Run("a post that only shares a stray word isn't similar, so it is sent", func(t *testing.T) {
+		f := roadmap()
+		// Search always returns its best guesses.
+		f.searchHits = []string{probes, bareMet}
+		r := run(t, f, nil, "submit", "--title", "Slack alerts for failed deploys", "--body", "Tell my team when an instance of a service fails.")
+		if r.err != nil || len(f.submissions) != 1 || strings.Contains(r.notes, "similar") {
+			t.Errorf("err %v, submissions %d, notes %q; want it sent without a question", r.err, len(f.submissions), r.notes)
+		}
+	})
+
+	t.Run("a draft that says nothing to search for is sent", func(t *testing.T) {
+		f := roadmap()
+		f.searchHits = []string{wildcard}
+		r := run(t, f, nil, "submit", "--title", "What is this?", "--body", "How do I use it?")
+		if r.err != nil || len(f.submissions) != 1 || len(f.queries) != 0 {
+			t.Errorf("err %v, submissions %d, queries %v", r.err, len(f.submissions), f.queries)
 		}
 	})
 
 	t.Run("a search that fails doesn't stop feedback", func(t *testing.T) {
 		f := roadmap()
 		f.searchErr = errors.New("search is down")
-		r := run(t, f, nil, "submit", "--title", "T", "--body", "B")
+		r := run(t, f, nil, "submit", "--title", "Wildcards", "--body", "B")
 		if r.err != nil || len(f.submissions) != 1 || !strings.Contains(r.notes, "Couldn't look for similar posts (search is down)") {
 			t.Errorf("err %v, notes %q", r.err, r.notes)
 		}
