@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -329,9 +330,47 @@ func TestSubmissionReviews(t *testing.T) {
 	}
 	has := func(obj client.Object) error { return c.Get(ctx, client.ObjectKeyFromObject(obj), obj) }
 
+	// applied waits for the decision on name to be carried out. The outcome
+	// is queued before that is recorded, so after this the submitter's
+	// digest either has its line or never will.
+	applied := func(name string) {
+		eventually(t, name+" applied", func() error {
+			var r v1.SubmissionReview
+			if err := c.Get(ctx, types.NamespacedName{Name: name}, &r); err != nil {
+				return err
+			}
+			if !r.Status.Applied {
+				return errorf("not applied")
+			}
+			return nil
+		})
+	}
+	// told checks user's digest holds exactly want, in order, each with a
+	// time. The times are returned.
+	told := func(t *testing.T, user string, want ...v1.DigestItem) []metav1.Time {
+		t.Helper()
+		got, err := digestItems(c, user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := make([]metav1.Time, len(got))
+		for i := range got {
+			if got[i].At.IsZero() {
+				t.Errorf("%s: line %d has no time", user, i)
+			}
+			at[i], got[i].At = got[i].At, metav1.Time{}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s was told %+v, want %+v", user, got, want)
+		}
+		return at
+	}
+
 	t.Run("new submissions wait for review", func(t *testing.T) {
 		submit("sub-new", "u1")
 		phase("sub-new", v1.SubmissionPhasePendingReview, "")
+		// Nothing is decided, so the submitter is told nothing.
+		told(t, "u1")
 	})
 
 	// triaged waits for the security check's result on a review.
@@ -394,6 +433,56 @@ func TestSubmissionReviews(t *testing.T) {
 		phase("sub-rej", v1.SubmissionPhaseRejected, "")
 	})
 
+	t.Run("the submitter is told about a rejection once, dated when staff decided", func(t *testing.T) {
+		reviewed := metav1.NewTime(time.Date(2026, 12, 1, 9, 30, 0, 0, time.UTC))
+		submit("sub-rej-told", "u20")
+		decide("sub-rej-told", v1.SubmissionReviewSpec{Decision: v1.ReviewDecisionRejected, Reason: "Out of scope", ReviewedAt: &reviewed})
+		applied("sub-rej-told")
+		// The line names the submission, whose status has the reason.
+		at := told(t, "u20", v1.DigestItem{Event: v1.DigestEventRejected, Submission: "sub-rej-told"})
+		if len(at) == 1 && !at[0].Equal(&reviewed) {
+			t.Errorf("dated %s, want %s", at[0], reviewed)
+		}
+
+		// The digest is sent and cleared. Reconciling the review again, as a
+		// restart or a resync does, doesn't queue the line a second time.
+		if err := c.Delete(ctx, &v1.FeedbackDigest{ObjectMeta: metav1.ObjectMeta{Name: "u20"}}); err != nil {
+			t.Fatal(err)
+		}
+		r := &ReviewReconciler{Client: c}
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "sub-rej-told"}}); err != nil {
+			t.Fatal(err)
+		}
+		told(t, "u20")
+	})
+
+	t.Run("two rejections are two lines", func(t *testing.T) {
+		for _, name := range []string{"sub-rej-a", "sub-rej-b"} {
+			submit(name, "u21")
+			decide(name, v1.SubmissionReviewSpec{Decision: v1.ReviewDecisionRejected, Reason: "Out of scope"})
+			applied(name)
+		}
+		told(t, "u21",
+			v1.DigestItem{Event: v1.DigestEventRejected, Submission: "sub-rej-a"},
+			v1.DigestItem{Event: v1.DigestEventRejected, Submission: "sub-rej-b"})
+	})
+
+	t.Run("someone who turned digest emails off is told nothing", func(t *testing.T) {
+		off := false
+		if err := c.Create(ctx, &v1.FeedbackProfile{ObjectMeta: metav1.ObjectMeta{Name: "u22"},
+			Spec: v1.FeedbackProfileSpec{UserRef: v1.UserReference{Name: "u22"}, DigestEmails: &off}}); err != nil {
+			t.Fatal(err)
+		}
+		// The operator reads the profile from its cache.
+		eventually(t, "profile in the cache", func() error {
+			return c.Get(ctx, types.NamespacedName{Name: "u22"}, &v1.FeedbackProfile{})
+		})
+		submit("sub-rej-quiet", "u22")
+		decide("sub-rej-quiet", v1.SubmissionReviewSpec{Decision: v1.ReviewDecisionRejected, Reason: "Out of scope"})
+		applied("sub-rej-quiet")
+		told(t, "u22")
+	})
+
 	t.Run("merged into a post", func(t *testing.T) {
 		if err := c.Create(ctx, &v1.Post{ObjectMeta: metav1.ObjectMeta{Name: "a.b.10"}}); err != nil {
 			t.Fatal(err)
@@ -418,6 +507,9 @@ func TestSubmissionReviews(t *testing.T) {
 			}
 			return nil
 		})
+		// The submitter is told which post their feedback was merged into.
+		applied("sub-merge")
+		told(t, "u5", v1.DigestItem{Event: v1.DigestEventMerged, Post: "a.b.10"})
 	})
 
 	t.Run("approved, then linked when its post syncs", func(t *testing.T) {
@@ -434,6 +526,8 @@ func TestSubmissionReviews(t *testing.T) {
 			}
 			return nil
 		})
+		// There is no post to point the submitter at yet, so nothing is said.
+		told(t, "u6")
 		// feedback-sync creates the issue and syncs its post.
 		post := &v1.Post{ObjectMeta: metav1.ObjectMeta{Name: "datum-cloud.enhancements.99",
 			Annotations: map[string]string{v1.FromSubmissionAnnotation: "sub-ok"}}}
@@ -451,6 +545,8 @@ func TestSubmissionReviews(t *testing.T) {
 			}
 			return has(&v1.Vote{ObjectMeta: metav1.ObjectMeta{Name: v1.OwnedName(post.Name, "u6")}})
 		})
+		// Now the submitter is told, with the post their feedback became.
+		told(t, "u6", v1.DigestItem{Event: v1.DigestEventApproved, Post: post.Name})
 	})
 
 	t.Run("the review goes with its submission", func(t *testing.T) {
@@ -652,6 +748,10 @@ func TestSecurityReports(t *testing.T) {
 		moved(t, sub, ref, &v1.SecurityReport{ObjectMeta: metav1.ObjectMeta{Name: v1.MovedReportName(sub.Name, sub.UID)}})
 		if err := get(other); err != nil || other.Spec.Title != "other" {
 			t.Errorf("the other report changed: %v", err)
+		}
+		// The security report has its own emails; the digest says nothing.
+		if items, err := digestItems(c, "u7"); err != nil || len(items) != 0 {
+			t.Errorf("the mover's digest has %v (%v), want nothing", items, err)
 		}
 	})
 

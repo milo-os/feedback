@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -143,6 +144,9 @@ func (r *SubmissionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 //     name; then the submitter follows (reason submitted) and votes, and the
 //     submission links to the post.
 //
+// Once a decision is carried out the submitter is told: a line is queued for
+// their digest (see outcomeItem).
+//
 // MoveToSecurity is carried out by MoveReconciler.
 // status.applied is set once a decision is fully carried out.
 type ReviewReconciler struct {
@@ -203,10 +207,40 @@ func (r *ReviewReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	cond := metav1.Condition{Type: ConditionApplied, Status: metav1.ConditionTrue, Reason: string(d), ObservedGeneration: review.Generation}
 	if pending != "" {
 		cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, "WaitingForPost", pending
+	} else if err := queueDigest(ctx, r.Client, sub.Spec.UserRef.Name, []v1.DigestItem{outcomeItem(&review, &sub)}); err != nil {
+		// Queued before status.applied is set, which is what stops this
+		// running again: a failure here is retried, and a retry after it
+		// replaces the line rather than adding one.
+		return ctrl.Result{}, fmt.Errorf("telling %s the outcome of %s: %w", sub.Spec.UserRef.Name, sub.Name, err)
 	}
 	review.Status.Applied = pending == ""
 	meta.SetStatusCondition(&review.Status.Conditions, cond)
 	return ctrl.Result{}, r.Status().Update(ctx, &review)
+}
+
+// outcomeItem is the digest line that tells a submitter what staff decided
+// about sub, whose status already says it: the post their feedback became
+// (approved) or was merged into (merged), or the submission itself
+// (rejected), whose status has the reason staff gave. It is dated when the
+// decision was made.
+func outcomeItem(review *v1.SubmissionReview, sub *v1.Submission) v1.DigestItem {
+	it := v1.DigestItem{At: metav1.NewTime(time.Now().UTC().Truncate(time.Second))}
+	if t := review.Spec.ReviewedAt; t != nil {
+		it.At = *t
+	}
+	switch sub.Status.Phase {
+	case v1.SubmissionPhaseApproved:
+		it.Event = v1.DigestEventApproved
+	case v1.SubmissionPhaseMerged:
+		it.Event = v1.DigestEventMerged
+	default:
+		it.Event, it.Submission = v1.DigestEventRejected, sub.Name
+		return it
+	}
+	if sub.Status.PostRef != nil {
+		it.Post = sub.Status.PostRef.Name
+	}
+	return it
 }
 
 func samePost(a, b *v1.PostReference) bool {

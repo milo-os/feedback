@@ -13,6 +13,8 @@ spec:
       - staff-user approves one: feedback-sync creates its issue in the fake
         GitHub and syncs the post back; the operator links it and has the
         submitter vote on and follow it.
+      - each outcome is queued in the submitter's digest, dated when staff
+        decided.
   steps:
     - name: send
       try:
@@ -53,6 +55,7 @@ spec:
                 milo delete submissions.feedback.miloapis.com $s --ignore-not-found --wait=false || true
                 milo delete submissionreviews.feedback.miloapis.com $s --ignore-not-found --wait=false || true
               done
+              milo delete feedbackdigests.feedback.miloapis.com test-user --ignore-not-found --wait=false || true
 
     - name: reject
       try:
@@ -68,6 +71,11 @@ spec:
               eventually 60 "submission is Rejected" is Rejected jget submission e2e-sub-reject '{.status.phase}'
               is "Already on the roadmap." jget submission e2e-sub-reject '{.status.reason}' || fail "reason not copied: $(jget submission e2e-sub-reject '{.status}')"
               eventually 60 "review is applied" is true jget submissionreview e2e-sub-reject '{.status.applied}'
+              # The submitter is told, and the line is this decision's: it
+              # carries the time staff decided.
+              line='{range .spec.items[?(@.submission=="e2e-sub-reject")]}{.event} {.at}{end}'
+              is "rejected $(jget submissionreview e2e-sub-reject '{.spec.reviewedAt}')" jget feedbackdigest test-user "$line" \
+                || fail "test-user's digest: $(jget feedbackdigest test-user '{.spec.items}')"
               expect 422 "a decision can't change" staff-user PATCH "$(url platform submissionreviews/e2e-sub-reject)" '{"spec":{"decision":"Approved","publicTitle":"x","publicBody":"y"}}'
               expect 200 "test-user sees the rejection" test-user GET "$(url test-user submissions/e2e-sub-reject)"
               [ "$(jqo .status.reason)" = "Already on the roadmap." ] || fail "test-user sees: $(jqo .status)"
@@ -91,4 +99,8 @@ spec:
               eventually 60 "submitter votes on the post" jget vote "$p.test-user" '{.metadata.name}'
               eventually 60 "submitter follows the post" is submitted jget subscription "$p.test-user" '{.spec.reason}'
               eventually 60 "review is applied" is "true True" jget submissionreview e2e-sub-approve '{.status.applied} {.status.conditions[?(@.type=="Applied")].status}'
+              # The submitter is told which post their feedback became.
+              line="{range .spec.items[?(@.post==\"$p\")]}{.event} {.at}{end}"
+              is "approved $(jget submissionreview e2e-sub-approve '{.spec.reviewedAt}')" jget feedbackdigest test-user "$line" \
+                || fail "test-user's digest: $(jget feedbackdigest test-user '{.spec.items}')"
               eventually 60 "the post counts the vote" is 1 jget post "$p" '{.status.votes.total}'
