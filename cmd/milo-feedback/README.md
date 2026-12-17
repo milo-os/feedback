@@ -68,9 +68,11 @@ Showing 2 of 154 posts. Use --limit 0 for all of them.
   it, without your name, organization or attachments, and you vote for and
   follow that post automatically. If it duplicates a post, they merge it and
   you vote for that one instead.
-  - Before sending, it searches for posts like yours, using the title and the
-    start of the body, and shows the closest three. At a terminal you can
-    pick one to vote for instead, or press Enter to send.
+  - Before sending, it looks for posts about the same thing, by the keywords
+    in the title and the start of the body, and shows up to three. At a
+    terminal you can pick one to vote for instead, or press Enter to send.
+    A post that only shares a stray word with yours isn't shown, and with
+    nothing to show it sends without asking.
   - Posts that have shipped are listed apart, since the thing may already
     exist; there is nothing to vote for on those. Closed posts are left out.
   - **With no terminal** (a script, a pipe or an agent), similar posts stop

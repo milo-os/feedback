@@ -16,6 +16,7 @@ import (
 	"golang.org/x/net/html"
 	"golang.org/x/sync/errgroup"
 
+	similarposts "go.miloapis.com/feedback/internal/similar"
 	v1 "go.miloapis.com/feedback/pkg/apis/feedback/v1alpha1"
 )
 
@@ -50,8 +51,6 @@ const (
 	// Similar posts shown with a draft, from the best few search results.
 	similarLimit  = 3
 	similarSearch = 10
-	// similarBody is how much of the body joins the title in that search.
-	similarBody = 200
 	// maxFollowed is how many followed posts mine reads.
 	maxFollowed = 50
 	// maxBodyRunes caps a post's body in get.
@@ -228,8 +227,9 @@ func registerFeedbackTools(s *mcp.Server, t *tools) {
 	}, t.vote)
 
 	addTool(s, t, ToolUnvote, &mcp.Tool{
-		Name:        ToolUnvote,
-		Description: "Take the person's vote off a feedback post. Only when they ask to.",
+		Name: ToolUnvote,
+		Description: "Take the person's vote off a feedback post. Only when they ask to. They still follow the post " +
+			"afterwards, so they still hear when it moves.",
 		Annotations: writes(true),
 	}, t.unvote)
 
@@ -551,7 +551,7 @@ func (t *tools) unvote(ctx context.Context, c *caller, args PostArgs) answer {
 	case err != nil:
 		return failed(err)
 	default:
-		out.Note = "Their vote is removed."
+		out.Note = "Their vote is removed. They still follow the post; they can stop with `datumctl feedback unfollow " + name + "`."
 	}
 	return done(out)
 }
@@ -683,11 +683,13 @@ func checkLength(field, value string, limit int) string {
 	return ""
 }
 
-// similar finds the posts that look like a draft: the open ones, which the
-// person could vote for instead, and the ones that already shipped.
+// similar finds the posts about the same thing as a draft: the open ones,
+// which the person could vote for instead, and the ones that already shipped.
 func (c *caller) similar(ctx context.Context, title, body string) (open, shipped []postOut, err error) {
-	r := []rune(body)
-	query := strings.Join(strings.Fields(title+" "+string(r[:min(len(r), similarBody)])), " ")
+	query := similarposts.Query(title, body)
+	if query == "" {
+		return nil, nil, nil
+	}
 	posts, err := c.find(ctx, query, similarSearch)
 	if err != nil {
 		return nil, nil, err
@@ -695,6 +697,9 @@ func (c *caller) similar(ctx context.Context, title, body string) (open, shipped
 	for _, p := range posts {
 		if len(open)+len(shipped) == similarLimit {
 			break
+		}
+		if !similarposts.Matches(title, body, p.Title) {
+			continue
 		}
 		switch v1.PostState(p.Status) {
 		case v1.PostStateClosed:

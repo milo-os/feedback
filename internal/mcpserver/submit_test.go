@@ -25,7 +25,7 @@ func with(args map[string]any, extra map[string]any) map[string]any {
 
 func TestSubmitDraftsFirstAndSendsNothing(t *testing.T) {
 	e := setup(t)
-	e.milo.searchResults = []string{"datum-cloud.enhancements.650", "datum-cloud.enhancements.913", "datum-cloud.enhancements.700"}
+	e.milo.searchResults = []string{"datum-cloud.enhancements.650", "datum-cloud.enhancements.700", "datum-cloud.enhancements.913", "datum-cloud.enhancements.701"}
 	out := ok[submitDraftOut](t, e.session(t, MCPPath, asAlice), ToolSubmit, wildcardIdea)
 
 	if out.Sent || out.ConfirmToken == "" {
@@ -34,12 +34,20 @@ func TestSubmitDraftsFirstAndSendsNothing(t *testing.T) {
 	if out.Draft != (submitDraft{Kind: "idea", Title: "Wildcard hostnames on load balancers", Body: "I'd like *.example.com to reach one load balancer."}) {
 		t.Errorf("draft = %+v", out.Draft)
 	}
-	// Closed posts aren't offered; shipped ones are listed apart.
+	// Closed posts aren't offered, nor is "Custom hostnames", which shares one
+	// word with the draft; shipped ones are listed apart.
 	if len(out.SimilarPosts) != 1 || out.SimilarPosts[0].Name != "datum-cloud.enhancements.913" {
 		t.Errorf("similar = %+v", out.SimilarPosts)
 	}
-	if len(out.AlreadyShipped) != 1 || out.AlreadyShipped[0].Name != "datum-cloud.enhancements.700" {
+	if len(out.AlreadyShipped) != 1 || out.AlreadyShipped[0].Name != "datum-cloud.enhancements.701" {
 		t.Errorf("shipped = %+v", out.AlreadyShipped)
+	}
+	for _, r := range e.milo.seen() {
+		if strings.HasSuffix(r.Path, "/resourcesearchqueries") {
+			if got := r.Body["spec"].(map[string]any)["query"]; got != "wildcard hostnames load balancers example.com reach one" {
+				t.Errorf("searched for %q, want the draft's keywords", got)
+			}
+		}
 	}
 	if out.ExpiresAt != "2026-12-17T12:15:00Z" {
 		t.Errorf("expires at %s", out.ExpiresAt)

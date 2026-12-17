@@ -17,6 +17,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"go.miloapis.com/feedback/internal/similar"
 	v1 "go.miloapis.com/feedback/pkg/apis/feedback/v1alpha1"
 )
 
@@ -29,9 +30,6 @@ const (
 	// similarSearch how many are asked for, since closed ones are left out.
 	similarLimit  = 3
 	similarSearch = 10
-	// similarBody is how much of the body joins the title in the search for
-	// similar posts.
-	similarBody = 200
 )
 
 // binaryTypes are the non-text files feedback-uploads accepts, as their
@@ -249,27 +247,24 @@ which goes straight to the Security Team and is never made public.`,
 	return cmd
 }
 
-// similarQuery is the keyword search for posts like a draft: its title and
-// the start of its body.
-func similarQuery(title, body string) string {
-	r := []rune(body)
-	if len(r) > similarBody {
-		r = r[:similarBody]
-	}
-	return strings.Join(strings.Fields(title+" "+string(r)), " ")
-}
-
-// similarPosts finds the closest posts to a draft, at most similarLimit of
-// them: the ones still open, which can be voted for, and the ones already
+// similarPosts finds the posts about the same thing as a draft, at most
+// similarLimit of them: the ones still open, which can be voted for, and the ones already
 // shipped, which may be what is being asked for. Closed posts are left out.
 func similarPosts(ctx context.Context, client api, title, body string) (open, shipped []postSummary, err error) {
-	posts, err := search(ctx, client, similarQuery(title, body), similarSearch)
+	query := similar.Query(title, body)
+	if query == "" {
+		return nil, nil, nil
+	}
+	posts, err := search(ctx, client, query, similarSearch)
 	if err != nil {
 		return nil, nil, err
 	}
 	for _, p := range posts {
 		if len(open)+len(shipped) == similarLimit {
 			break
+		}
+		if !similar.Matches(title, body, p.Title) {
+			continue
 		}
 		switch v1.PostState(p.Status) {
 		case v1.PostStateClosed:

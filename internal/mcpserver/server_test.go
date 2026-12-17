@@ -63,8 +63,10 @@ func newFakeMilo() *fakeMilo {
 					"work":{"total":2,"done":1,"items":[{"kind":"issue","ref":"datum-cloud/alb#4","title":"Wildcard certificates","state":"closed","url":"https://github.com/datum-cloud/alb/issues/4"}]}}}}`,
 			"datum-cloud.enhancements.700": `{"metadata":{"name":"datum-cloud.enhancements.700"},"status":{
 				"title":"Custom hostnames","state":"shipped","votes":{"total":30},"delivery":{"stage":"released"}}}`,
+			"datum-cloud.enhancements.701": `{"metadata":{"name":"datum-cloud.enhancements.701"},"status":{
+				"title":"Wildcard hostnames on gateways","state":"shipped","votes":{"total":8},"delivery":{"stage":"released"}}}`,
 			"datum-cloud.enhancements.650": `{"metadata":{"name":"datum-cloud.enhancements.650"},"status":{
-				"title":"Old hostname idea","state":"closed","votes":{"total":1}}}`,
+				"title":"Wildcard hostnames, the old idea","state":"closed","votes":{"total":1}}}`,
 			"datum-cloud.enhancements.800": `{"metadata":{"name":"datum-cloud.enhancements.800"},"status":{
 				"title":"Wildcards, again","state":"closed","mergedInto":"datum-cloud.enhancements.913"}}`,
 		},
@@ -645,7 +647,7 @@ func TestUnvoteTakesOnlyThePersonsOwnVoteOff(t *testing.T) {
 	e.milo.votes["datum-cloud.enhancements.913.bob-id"] = true
 	s := e.session(t, MCPPath, asAlice)
 	out := ok[voteOut](t, s, ToolUnvote, map[string]any{"post": "datum-cloud.enhancements.913"})
-	if out.YouVoted || out.Note != "Their vote is removed." {
+	if out.YouVoted || !strings.Contains(out.Note, "vote is removed. They still follow the post") {
 		t.Errorf("got %+v", out)
 	}
 	if e.milo.votes["datum-cloud.enhancements.913."+alice] || !e.milo.votes["datum-cloud.enhancements.913.bob-id"] {

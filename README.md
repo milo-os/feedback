@@ -475,7 +475,7 @@ Milo audits feedback writes like any other CRD. Its audit policy (in `datum-clou
 - **Hidden posts:** the policy's condition leaves them out, and hiding a post removes it from the index. The condition reads `spec.hidden`, and the indexer can't evaluate it on an object with no `spec` (it logs an error and treats the post as not matching, which also deletes it from the index), so the `Post` CRD defaults `spec` to `{}`.
 - **Never indexed:** submissions, reviews, security reports, votes and follows.
 - **What it relies on:** the indexer reads objects from Milo's audit log, so it needs Milo to log feedback writes at `RequestResponse` (see Audit and activity).
-- **Draft text in queries:** similar-posts search sends a draft's title and body as the query, and someone may type a vulnerability into the general form before staff move it to the security track. Milo audits `ResourceSearchQuery` at `Metadata` only (its own rule, datum-cloud/infra#9711), so query text never reaches the audit log, and the search service only logs it at debug verbosity, which isn't enabled.
+- **Draft text in queries:** similar-posts search sends keywords from a draft's title and body as the query, and someone may type a vulnerability into the general form before staff move it to the security track. Milo audits `ResourceSearchQuery` at `Metadata` only (its own rule, datum-cloud/infra#9711), so query text never reaches the audit log, and the search service only logs it at debug verbosity, which isn't enabled.
 - **Measuring lag:** `hack/search-lag.sh <post>` measures how long a post change takes to reach the index. Run it against staging with a platform-root kubeconfig; it hides a visible post briefly and always puts back its original `spec.hidden`.
 
 ### Who can search posts
@@ -555,12 +555,15 @@ tools under two names:
 - **Sending takes two calls.** `submit` and `report` first return the draft
   and a `confirmToken`, and write nothing. The second call sends the draft
   when it carries that token. The token covers the person and every field of
-  the draft and lasts 15 minutes, so what is sent is what was shown; anything
-  else gets the draft back to confirm again. It is keyed with the caller's
-  token, which the model never sees, and nothing is stored. The token proves
-  the draft was returned first. It can't prove the person agreed: that is
-  Patch's own rule, repeated in each tool's description and in what the first
-  call returns.
+  the draft and lasts 15 minutes; anything else gets the draft back to
+  confirm again. It is keyed with the caller's token, which the model never
+  sees, and nothing is stored.
+- **That doesn't prove the person agreed.** Patch keeps only the text of a
+  conversation between messages, so after a "yes" it has no token: it drafts
+  again and sends that in the same turn. Asking first, and sending the text
+  that was shown, rest on Patch's own rule to get an explicit yes, repeated
+  in each tool's description and in what the first call returns. Enforcing
+  them would be a change in Patch (milo-os/assistant#188).
 - **Feedback and security stay apart.** `submit` shows posts that look
   similar, so the person can vote for one instead, and its description sends
   anything that could be a vulnerability to `security__report`. `report`
@@ -602,6 +605,7 @@ internal/mcpserver/       the feedback-mcp service: Patch's tools
 internal/milo/            voter lookups in Milo
 internal/natstest/        an in-process JetStream for tests
 internal/ratelimit/       per-user token bucket
+internal/similar/         which posts are about the same thing as a draft, for the plugin and feedback-mcp
 internal/uploads/         the feedback-uploads HTTP service
 internal/webhook/         admission webhooks Milo calls
 pkg/apis/feedback/        feedback.miloapis.com/v1alpha1 types (CRDs)
