@@ -227,8 +227,9 @@ func registerFeedbackTools(s *mcp.Server, t *tools) {
 	}, t.vote)
 
 	addTool(s, t, ToolUnvote, &mcp.Tool{
-		Name:        ToolUnvote,
-		Description: "Take the person's vote off a feedback post. Only when they ask to.",
+		Name: ToolUnvote,
+		Description: "Take the person's vote off a feedback post. Only when they ask to. They still follow the post " +
+			"afterwards, so they still hear when it moves.",
 		Annotations: writes(true),
 	}, t.unvote)
 
@@ -550,7 +551,7 @@ func (t *tools) unvote(ctx context.Context, c *caller, args PostArgs) answer {
 	case err != nil:
 		return failed(err)
 	default:
-		out.Note = "Their vote is removed."
+		out.Note = "Their vote is removed. They still follow the post; they can stop with `datumctl feedback unfollow " + name + "`."
 	}
 	return done(out)
 }

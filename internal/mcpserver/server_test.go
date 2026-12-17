@@ -647,7 +647,7 @@ func TestUnvoteTakesOnlyThePersonsOwnVoteOff(t *testing.T) {
 	e.milo.votes["datum-cloud.enhancements.913.bob-id"] = true
 	s := e.session(t, MCPPath, asAlice)
 	out := ok[voteOut](t, s, ToolUnvote, map[string]any{"post": "datum-cloud.enhancements.913"})
-	if out.YouVoted || out.Note != "Their vote is removed." {
+	if out.YouVoted || !strings.Contains(out.Note, "vote is removed. They still follow the post") {
 		t.Errorf("got %+v", out)
 	}
 	if e.milo.votes["datum-cloud.enhancements.913."+alice] || !e.milo.votes["datum-cloud.enhancements.913.bob-id"] {
