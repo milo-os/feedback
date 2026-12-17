@@ -555,12 +555,15 @@ tools under two names:
 - **Sending takes two calls.** `submit` and `report` first return the draft
   and a `confirmToken`, and write nothing. The second call sends the draft
   when it carries that token. The token covers the person and every field of
-  the draft and lasts 15 minutes, so what is sent is what was shown; anything
-  else gets the draft back to confirm again. It is keyed with the caller's
-  token, which the model never sees, and nothing is stored. The token proves
-  the draft was returned first. It can't prove the person agreed: that is
-  Patch's own rule, repeated in each tool's description and in what the first
-  call returns.
+  the draft and lasts 15 minutes; anything else gets the draft back to
+  confirm again. It is keyed with the caller's token, which the model never
+  sees, and nothing is stored.
+- **That doesn't prove the person agreed.** Patch keeps only the text of a
+  conversation between messages, so after a "yes" it has no token: it drafts
+  again and sends that in the same turn. Asking first, and sending the text
+  that was shown, rest on Patch's own rule to get an explicit yes, repeated
+  in each tool's description and in what the first call returns. Enforcing
+  them would be a change in Patch (milo-os/assistant#188).
 - **Feedback and security stay apart.** `submit` shows posts that look
   similar, so the person can vote for one instead, and its description sends
   anything that could be a vulnerability to `security__report`. `report`
