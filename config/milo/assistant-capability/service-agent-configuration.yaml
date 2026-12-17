@@ -1,0 +1,105 @@
+# What feedback's agent offers: concepts to explain and tools to call.
+#
+# New versions ship as new objects (feedback-assistant-v2, ...) rather than
+# edits to this one, so it is always clear which content a person saw. The
+# newest Published one wins.
+apiVersion: services.miloapis.com/v1alpha1
+kind: ServiceAgentConfiguration
+metadata:
+  name: feedback-assistant-v1
+  labels:
+    app.kubernetes.io/name: feedback-assistant
+    app.kubernetes.io/part-of: feedback.miloapis.com
+spec:
+  serviceAgentRef:
+    name: feedback-assistant
+  phase: Published
+  # Our own stamp for the content below. Bump it, as a new object, whenever
+  # that content changes.
+  version: v1
+  # Where the feedback team reads reports of things the assistant could not do.
+  reportingProject: datum-cloud
+
+  knowledge:
+    # Short explanations so basic questions need no tool call.
+    concepts:
+      - gvk:
+          group: feedback.miloapis.com
+          kind: Post
+        summary: "A public item on Datum Cloud's roadmap, backed by a GitHub issue: a feature request, idea or bug. It has a status (none, backlog, planning, on-deck, in-progress, shipped or closed), a delivery stage that follows the work behind it (requested, planned, picked-up, released or closed) and a vote count. Anyone signed in can vote for a post and follow it."
+      - gvk:
+          group: feedback.miloapis.com
+          kind: Vote
+        summary: "One person's vote for a post. Voting also follows the post, so the person hears when it moves. A person votes for a post once."
+      - gvk:
+          group: feedback.miloapis.com
+          kind: Submission
+        summary: "Private feedback a person sent to Datum staff: an idea, a bug or anything else. Staff review every one. If they accept it they write a public post from it, without the person's name, organization or attachments, and the person votes for and follows that post automatically. It can also be merged into a post that already covers it, or not accepted, with a reason."
+      - gvk:
+          group: feedback.miloapis.com
+          kind: SecurityReport
+        summary: "A private vulnerability report to Datum's Security Team. It is never made public, never becomes a post and never appears in search. It moves through Received, Triaged, Fixing and Fixed (or Disclosed, NotApplicable, Duplicate), and the reporter sees its phase, severity and timeline."
+
+  tools:
+    mcpServers:
+      # Served by `feedback mcp` (config/components/patch-tools). The tools
+      # reach the assistant as "feedback__<tool>".
+      #
+      # HTTPS, as every URL here is: the assistant only sends the caller's
+      # token over HTTPS, and feedback-mcp serves a certificate from the
+      # control plane's issuer for this name. The assistant forwards the
+      # caller's identity only to hosts on its
+      # CAPABILITY_IDENTITY_FORWARD_HOSTS list, so each environment has to
+      # list this one.
+      - name: feedback
+        endpoint: https://feedback-mcp.feedback-system.svc.cluster.local:8080/mcp
+        toolSelector:
+          # The approved list. Anything not named here is never offered to
+          # the assistant, even if feedback-mcp serves it.
+          include:
+            - search
+            - get
+            - vote
+            - unvote
+            - submit
+            - mine
+        # The tools that change something. submit sends nothing until the
+        # person has confirmed the draft its first call returns.
+        mutating:
+          - vote
+          - unvote
+          - submit
+      # The security report tools are a second server, so they reach the
+      # assistant as "security__<tool>".
+      - name: security
+        endpoint: https://feedback-mcp.feedback-system.svc.cluster.local:8080/security/mcp
+        toolSelector:
+          include:
+            - report
+            - mine
+        # report files nothing until the person has confirmed the draft its
+        # first call returns.
+        mutating:
+          - report
+
+  authority:
+    # Everything runs as the person asking, in their own user context, so
+    # this grants nothing they do not already have: every visible post, and
+    # only their own votes, follows, feedback and reports.
+    reads:
+      - gvk:
+          group: feedback.miloapis.com
+          kind: Post
+      - gvk:
+          group: feedback.miloapis.com
+          kind: Vote
+      - gvk:
+          group: feedback.miloapis.com
+          kind: Subscription
+      - gvk:
+          group: feedback.miloapis.com
+          kind: Submission
+      - gvk:
+          group: feedback.miloapis.com
+          kind: SecurityReport
+    maxTaskDurationSeconds: 60

@@ -1,0 +1,28 @@
+# patch-tools adds feedback-mcp, which serves feedback's tools to Datum's
+# assistant (Patch) over MCP: search, get, vote, unvote, submit and mine at
+# /mcp, and the security report tools report and mine at /security/mcp.
+#
+# It holds no credential. Every request calls Milo with the caller's own
+# token, in their own user context, so it needs no role in Milo and no access
+# to the cluster it runs in. It is written for Datum's platform, like
+# milo-integration, and needs:
+#
+#   - The feedback-mcp-milo-kubeconfig ConfigMap (key kubeconfig), naming the
+#     Milo API server and the trust bundle at /etc/kubernetes/pki/trust. It
+#     must carry no user: a kubeconfig that names a client certificate the
+#     pod doesn't mount fails at startup.
+#   - The datum-control-plane-trust-bundle ConfigMap, as for milo-integration.
+#   - The datum-control-plane ClusterIssuer, for its serving certificate. The
+#     assistant only sends a caller's token over HTTPS and verifies the
+#     certificate against the control plane's CA.
+#   - The assistant to forward callers' identities to
+#     feedback-mcp.feedback-system.svc.cluster.local:8080
+#     (CAPABILITY_IDENTITY_FORWARD_HOSTS), and the agent configuration that
+#     points it here.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+resources:
+  - serviceaccount.yaml
+  - deployment.yaml
+  - service.yaml

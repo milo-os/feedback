@@ -1,0 +1,15 @@
+# Feedback's agent for Datum's assistant (Patch): what it offers a person and
+# where its tools live. Opt-in, alongside config/components/patch-tools, which
+# serves those tools. It is applied to Milo, like the rest of config/milo.
+#
+# Nothing here reaches anyone on its own: the platform owner has to list
+# feedback-assistant in the services operator's
+# capabilities.entitlementFreeAgents, and the assistant has to forward
+# callers' identities to feedback-mcp (CAPABILITY_IDENTITY_FORWARD_HOSTS).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - service.yaml
+  - service-agent.yaml
+  - service-agent-configuration.yaml

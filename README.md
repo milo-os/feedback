@@ -7,8 +7,9 @@ posts synced from GitHub, votes, submissions, security reports, releases and
 changelog entries. They are CRDs installed in Milo, like billing's, so the
 website, cloud portal, `datumctl`, Patch and the staff portal all use Milo's
 API. The `feedback` operator reconciles them and serves their admission
-webhooks, `feedback sync` turns public GitHub issues into posts, and
-`feedback webhook` queues the GitHub App's webhooks for it.
+webhooks, `feedback sync` turns public GitHub issues into posts,
+`feedback webhook` queues the GitHub App's webhooks for it, and
+`feedback mcp` serves the tools Patch uses.
 
 - Product: [Platform Feedback](https://github.com/datum-cloud/enhancements/blob/main/enhancements/platform/feedback/README.md)
 - Design: [Platform Feedback: Architecture](https://github.com/datum-cloud/enhancements/pull/925)
@@ -533,10 +534,62 @@ It is its own Go module, so `task test` and `go build ./...` here don't reach
 it: run `go test ./...` in `cmd/milo-feedback`, as the Feedback Plugin
 workflow does.
 
+## Patch tools
+
+`feedback mcp` (feedback-mcp) serves feedback's tools to Datum's assistant,
+Patch, over MCP. It is two MCP servers on one port, so Patch can offer the
+tools under two names:
+
+| Endpoint | Patch calls them | Tools |
+| --- | --- | --- |
+| `/mcp` | `feedback__<tool>` | `search`, `get`, `vote`, `unvote`, `submit`, `mine` |
+| `/security/mcp` | `security__<tool>` | `report`, `mine` |
+
+- **It runs as the person.** The server holds no credential. Every request
+  calls Milo with the caller's own token, in their own user context, so a
+  tool sees every visible post and only that person's votes, follows,
+  feedback and reports. It needs no role in Milo. Feedback belongs to the
+  person, not a project, so the tools work whatever project the conversation
+  is about; the project only goes in the private context of feedback that is
+  sent.
+- **Sending takes two calls.** `submit` and `report` first return the draft
+  and a `confirmToken`, and write nothing. The second call sends the draft
+  when it carries that token. The token covers the person and every field of
+  the draft and lasts 15 minutes, so what is sent is what was shown; anything
+  else gets the draft back to confirm again. It is keyed with the caller's
+  token, which the model never sees, and nothing is stored. The token proves
+  the draft was returned first. It can't prove the person agreed: that is
+  Patch's own rule, repeated in each tool's description and in what the first
+  call returns.
+- **Feedback and security stay apart.** `submit` shows posts that look
+  similar, so the person can vote for one instead, and its description sends
+  anything that could be a vulnerability to `security__report`. `report`
+  never searches posts, tells the model never to include credentials or
+  other customers' data, and marks the report as filed by an agent
+  (`context.filedByAgent`).
+- **No attachments.** A chat has no file to hand over; the portal and
+  `datumctl feedback` take them.
+
+It serves HTTPS itself (`--tls-cert-file`, `--tls-key-file`), because the
+assistant only sends a caller's token over HTTPS, and Prometheus metrics on
+`--metrics-bind-address`: `feedback_mcp_tool_calls_total{tool,result}` and
+`feedback_mcp_tool_call_duration_seconds{tool}`. A result is `ok`, `draft`
+(the first call of `submit` or `report`), `refused` (the caller's input or
+state) or `error` (Milo or search failed, or the request carried no
+identity).
+
+To deploy it, add the `config/components/patch-tools` component and apply
+`config/milo/assistant-capability` to Milo: the catalog `Service`, the
+`feedback-assistant` agent and its configuration, which names the tools Patch
+may call. The agent asks to reach every project
+(`visibility.entitlement: None`), which the platform owner has to allow, and
+the assistant has to forward callers' identities to feedback-mcp
+(`CAPABILITY_IDENTITY_FORWARD_HOSTS`).
+
 ## Layout
 
 ```
-cmd/feedback/             operator, sync, uploads, webhook and version commands
+cmd/feedback/             operator, sync, uploads, webhook, mcp and version commands
 cmd/milo-feedback/        the datumctl feedback plugin, its own Go module
 internal/attachments/     the attachments bucket
 internal/controller/      reconcilers
@@ -545,6 +598,7 @@ internal/ghwebhook/        the feedback-webhook HTTP service and the events it q
 internal/githubsync/      which issues become posts, how they map, and the sweep and webhook consumer that write them
 internal/identity/        who a request comes from, from Milo's user info
 internal/index/           cache field indexes shared by reconcilers and webhooks
+internal/mcpserver/       the feedback-mcp service: Patch's tools
 internal/milo/            voter lookups in Milo
 internal/natstest/        an in-process JetStream for tests
 internal/ratelimit/       per-user token bucket
@@ -554,12 +608,14 @@ pkg/apis/feedback/        feedback.miloapis.com/v1alpha1 types (CRDs)
 config/crd/               generated CRDs, installed in Milo
 config/base/              operator, sync and uploads Deployments, Services, leader election RBAC
 config/components/        milo-integration: Milo kubeconfig, client and webhook certificates;
-                          github-webhooks: feedback-webhook and feedback-sync's NATS connection
+                          github-webhooks: feedback-webhook and feedback-sync's NATS connection;
+                          patch-tools: feedback-mcp
 config/nats-streams/      the webhook event stream and feedback-sync's consumer, for NACK
 config/milo/              applied to Milo: IAM (iam/), RBAC for the service's
                           components (rbac/), webhook config (webhook/),
                           activity rules (activity/), search index policies
-                          (search/), and optional role bindings (bindings/)
+                          (search/), optional role bindings (bindings/) and
+                          the agent Patch gets (assistant-capability/)
 config/samples/           an example of every resource
 hack/search-lag.sh        measures how long a post change takes to reach search
 hack/search-scope.sh      checks which Milo contexts can find a post in search

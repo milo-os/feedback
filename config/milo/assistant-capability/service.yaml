@@ -1,0 +1,23 @@
+# Feedback in the service catalog. An agent belongs to a Service, so this is
+# what feedback-assistant hangs from. Feedback has nothing to enable and
+# nothing to bill.
+apiVersion: services.miloapis.com/v1alpha1
+kind: Service
+metadata:
+  name: feedback
+  labels:
+    app.kubernetes.io/name: feedback
+    app.kubernetes.io/part-of: feedback.miloapis.com
+spec:
+  serviceName: feedback.miloapis.com
+  displayName: Feedback
+  description: |
+    Datum Cloud's public roadmap and the way to shape it: posts people can
+    vote for and follow, private feedback that staff review, and private
+    security reports.
+  owner:
+    producerProjectRef:
+      name: datum-cloud
+  enablementPolicy:
+    mode: SelfService
+  phase: Published

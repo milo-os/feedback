@@ -11,14 +11,19 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// TestDeploymentArgsParse checks every Deployment in config/base passes only
-// flags its command accepts, so a renamed or unbound flag fails here rather
-// than as a crash loop in a cluster.
+// TestDeploymentArgsParse checks every Deployment in config/base and
+// config/components passes only flags its command accepts, so a renamed or
+// unbound flag fails here rather than as a crash loop in a cluster.
 func TestDeploymentArgsParse(t *testing.T) {
 	files, err := filepath.Glob("../../config/base/*/deployment.yaml")
 	if err != nil || len(files) == 0 {
 		t.Fatalf("no deployments found: %v", err)
 	}
+	components, err := filepath.Glob("../../config/components/*/deployment.yaml")
+	if err != nil || len(components) == 0 {
+		t.Fatalf("no component deployments found: %v", err)
+	}
+	files = append(files, components...)
 	envRef := regexp.MustCompile(`\$\([A-Z_]+\)`)
 	for _, f := range files {
 		data, err := os.ReadFile(f)
