@@ -1,0 +1,13 @@
+# Only the assistant calls this Service, from inside the cluster. It serves
+# HTTPS itself, so nothing terminates TLS in front of it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: feedback-mcp
+spec:
+  selector:
+    app: feedback-mcp
+  ports:
+  - name: https
+    port: 8080
+    targetPort: https

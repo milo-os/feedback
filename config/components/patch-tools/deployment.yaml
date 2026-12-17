@@ -1,0 +1,108 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: feedback-mcp
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: feedback-mcp
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: feedback-mcp
+    spec:
+      serviceAccountName: feedback-mcp
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: mcp
+        image: ghcr.io/milo-os/feedback:latest
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          runAsUser: 65532
+          capabilities:
+            drop:
+            - ALL
+        command:
+        - /feedback
+        - mcp
+        args:
+        - --milo-kubeconfig=/etc/kubernetes/milo/kubeconfig
+        - --tls-cert-file=/etc/feedback-mcp/tls/tls.crt
+        - --tls-key-file=/etc/feedback-mcp/tls/tls.key
+        - --zap-encoder=json
+        ports:
+        - containerPort: 8080
+          name: https
+          protocol: TCP
+        - containerPort: 9090
+          name: metrics
+          protocol: TCP
+        resources:
+          requests:
+            cpu: 20m
+            memory: 48Mi
+          limits:
+            cpu: 500m
+            memory: 256Mi
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: https
+            scheme: HTTPS
+          periodSeconds: 20
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: https
+            scheme: HTTPS
+          periodSeconds: 10
+        volumeMounts:
+        - name: milo-kubeconfig
+          mountPath: /etc/kubernetes/milo
+          readOnly: true
+        - name: milo-trust-bundle
+          mountPath: /etc/kubernetes/pki/trust
+          readOnly: true
+        - name: serving-cert
+          mountPath: /etc/feedback-mcp/tls
+          readOnly: true
+      volumes:
+      # The environment provides this: the Milo API server and CA, and no
+      # user.
+      - name: milo-kubeconfig
+        configMap:
+          name: feedback-mcp-milo-kubeconfig
+      - name: milo-trust-bundle
+        configMap:
+          name: datum-control-plane-trust-bundle
+      # The certificate names the Service as it is deployed: feedback-mcp in
+      # feedback-system. A deployer that renames either must patch dns-names
+      # to match, or the assistant fails verification.
+      - name: serving-cert
+        csi:
+          driver: csi.cert-manager.io
+          readOnly: true
+          volumeAttributes:
+            csi.cert-manager.io/issuer-name: datum-control-plane
+            csi.cert-manager.io/issuer-kind: ClusterIssuer
+            csi.cert-manager.io/common-name: feedback-mcp
+            csi.cert-manager.io/dns-names: feedback-mcp,feedback-mcp.feedback-system.svc,feedback-mcp.feedback-system.svc.cluster.local
+            csi.cert-manager.io/key-usages: digital signature,key encipherment,server auth
+            csi.cert-manager.io/fs-group: "65532"
+      terminationGracePeriodSeconds: 30
