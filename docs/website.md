@@ -14,6 +14,10 @@ There are two halves, and they authenticate differently:
 The browser never calls the Datum API, and the website never holds a visitor's
 token.
 
+**Where you can build against it.** Staging has both halves. Production runs
+the feedback service, but the website's account can't read from it yet and the
+portal's website routes aren't switched on there, so build and test on staging.
+
 ## Reading
 
 ### Signing in
@@ -27,8 +31,11 @@ get and list posts, releases, changelog entries and security acknowledgements,
 and nothing else. Hidden posts are left out of everything it reads, so the
 website has no filtering of its own to do for them.
 
-On staging the API is `https://api.staging.env.datum.net`. The account and its
-binding are tracked in [datum-cloud/infra#12034](https://github.com/datum-cloud/infra/issues/12034).
+On staging the API is `https://api.staging.env.datum.net`. The account is
+`datum-net-miloapis-sa` in the `datum-cloud` project, and it already has the
+role. What's left is on the website's side: add a key to the account in the
+staging portal and put it in `datum-net-staging-secrets`. Production has no
+access yet. Both are tracked in [datum-cloud/infra#12034](https://github.com/datum-cloud/infra/issues/12034).
 
 ### The three lists
 
@@ -48,7 +55,7 @@ Each answers `{ "items": [...], "metadata": { "continue": "..." } }`. Pass
 **Keep them in a cache on the server and build every page from it.** List all
 three, hold them for 60 seconds, and sort, filter and count in memory. The API
 can filter (below) but it can't sort or count, and the lists are small enough
-to hold: staging has about 520 posts, 26 releases and 90 changelog entries. The
+to hold: staging has about 530 posts, 26 releases and 95 changelog entries. The
 full post list is about 3 MB because each post carries its body, so don't send
 it to the browser; send what each page shows.
 
@@ -281,6 +288,8 @@ way the site already does for `session-status`. Writes also need the header
   count you are showing and mark the post voted; don't wait for the list.
 - **Voted state** comes from `me`: fetch it once per page for a signed-in
   visitor and mark the posts whose names are in `votes`.
+- **A vote follows the post.** Whoever votes, or sends feedback that becomes a
+  post, gets the daily email when it moves (see [Updates by email](#updates-by-email)).
 - **Feedback isn't public.** What a visitor sends goes to staff, who approve it
   as a public post, merge it into one, or reject it. It doesn't appear in the
   posts list until then. `me` returns each submission's status, and the post it
@@ -298,8 +307,26 @@ Errors are `{ "error": "<code>" }`:
 | 400 | `invalid_input` | The body is too short (under 10 characters) or too long (over 4000) |
 | 502, 503 | `upstream_unavailable`, `feedback_unavailable` | Try again later |
 
-These routes are added in [datum-cloud/cloud-portal#1944](https://github.com/datum-cloud/cloud-portal/pull/1944). The portal's own
-write-up is `docs/architecture/website-api.md` in that repository.
+These routes are live on the staging portal ([datum-cloud/cloud-portal#1944](https://github.com/datum-cloud/cloud-portal/pull/1944)).
+Where the portal doesn't have the feedback service switched on
+(`WEBSITE_FEEDBACK_SERVICE`), which today includes production, sent feedback is
+only written to the portal's log, and voting and `me` answer 503
+`feedback_unavailable`. The portal's own write-up is
+`docs/architecture/website-api.md` in that repository.
+
+### Updates by email
+
+People who vote for a post, follow it, or send feedback get at most one email
+a day, at 15:00 UTC, and only on days something changed: a post they follow was
+picked up, part shipped, released or closed, or staff decided what to do with
+their feedback. It's on for staging now. Production sends nothing until it's
+switched on there.
+
+The website doesn't need to do anything for it. The links in the email go to
+the cloud portal: each post's page, the person's feedback, and their account
+settings, where they unfollow posts or turn the emails off. Where it's on, the
+confirmation after a vote or a submission can say "We'll email you when it
+moves". Leave that out in production until then.
 
 ### Testing signed-in calls on staging
 
@@ -317,9 +344,6 @@ Don't build against these:
 - **Search and "Similar feedback".** Search the cached list by title, summary
   and category for now. Whether the website's account may use the search
   service is undecided ([datum-cloud/infra#12034](https://github.com/datum-cloud/infra/issues/12034)).
-- **Updates by email.** The design's "We'll update you with progress" isn't
-  true yet: nothing emails voters or submitters ([#94](https://github.com/milo-os/feedback/issues/94), [#95](https://github.com/milo-os/feedback/issues/95)). Word the
-  confirmation without that promise until it is.
 - **Voter avatars.** Voters appear in `publicVoters` only if they chose to, and
   there is no way to choose yet, so the list is empty.
 - **Attachments.** The "+" on the form has nothing to send to from the website.
