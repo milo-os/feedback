@@ -55,6 +55,12 @@ func (c *clock) Set(t time.Time) {
 // and returns a client that reads straight from the API server.
 func start(t *testing.T, now *clock, files ...*attachments.Store) client.Client {
 	t.Helper()
+	return startWith(t, now, nil, files...)
+}
+
+// startWith is start with configure applied to the reconcilers' Options.
+func startWith(t *testing.T, now *clock, configure func(*Options), files ...*attachments.Store) client.Client {
+	t.Helper()
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Skip("KUBEBUILDER_ASSETS not set; run with task test")
 	}
@@ -63,7 +69,8 @@ func start(t *testing.T, now *clock, files ...*attachments.Store) client.Client 
 		t.Fatal(err)
 	}
 	env := &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		// testdata/crds stands in for Milo's own CRDs the operator writes.
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases"), filepath.Join("testdata", "crds")},
 		ErrorIfCRDPathMissing: true,
 	}
 	cfg, err := env.Start()
@@ -88,6 +95,9 @@ func start(t *testing.T, now *clock, files ...*attachments.Store) client.Client 
 	o := Options{Users: fakeUsers{}, Now: now.Now, Retention: DefaultAttachmentRetention}
 	if len(files) > 0 {
 		o.Files = files[0]
+	}
+	if configure != nil {
+		configure(&o)
 	}
 	if err := Setup(ctx, mgr, o); err != nil {
 		t.Fatal(err)

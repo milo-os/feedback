@@ -8,3 +8,6 @@ data:
   # gs://BUCKET, or s3://BUCKET?... for S3 and S3-compatible stores (see the
   # s3-attachments component).
   attachments-bucket: mem://
+  # The cloud portal's address, e.g. https://cloud.datum.net. The daily
+  # digest emails link into it. Empty sends no digest emails.
+  portal-url: ""

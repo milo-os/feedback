@@ -45,6 +45,7 @@ type operatorOptions struct {
 	submissionWindow        time.Duration
 	attachmentsBucket       string
 	attachmentRetention     time.Duration
+	digest                  controller.DigestEmail
 }
 
 func newOperatorCommand() *cobra.Command {
@@ -70,6 +71,10 @@ func newOperatorCommand() *cobra.Command {
 	f.DurationVar(&o.submissionWindow, "submission-window", 10*time.Minute, "Window for --submission-limit.")
 	f.StringVar(&o.attachmentsBucket, "attachments-bucket", "", "Bucket URL for attachments, shared with feedback-uploads. Empty refuses attachments.")
 	f.DurationVar(&o.attachmentRetention, "attachment-retention", controller.DefaultAttachmentRetention, "How long a submission keeps its attachments after its decision; then the operator deletes them and the submission stays. 0 keeps them until the submission is deleted.")
+	f.IntVar(&o.digest.Hour, "digest-hour", 15, "UTC hour of the day the daily digest emails are sent at, 0 to 23.")
+	f.StringVar(&o.digest.PortalURL, "portal-url", "", "The cloud portal's address, e.g. https://cloud.datum.net. Digest emails link into it. Empty sends no digest emails.")
+	f.StringVar(&o.digest.Namespace, "digest-email-namespace", "milo-system", "Milo namespace the digest Emails are created in.")
+	f.StringVar(&o.digest.Template, "digest-email-template", "feedback-digest", "Name of the digest EmailTemplate.")
 	goFlags := flag.NewFlagSet("zap", flag.ExitOnError)
 	zapOpts.BindFlags(goFlags)
 	f.AddGoFlagSet(goFlags)
@@ -80,6 +85,13 @@ func runOperator(o operatorOptions) error {
 	log := ctrl.Log.WithName("setup")
 	i := version.Get()
 	log.Info("Starting feedback operator", "version", i.Version, "gitCommit", i.GitCommit)
+
+	if o.digest.Hour < 0 || o.digest.Hour > 23 {
+		return fmt.Errorf("--digest-hour must be 0 to 23, not %d", o.digest.Hour)
+	}
+	if o.digest.PortalURL == "" {
+		log.Info("No --portal-url; digest emails won't be sent")
+	}
 
 	miloConfig, err := restConfig(o.miloKubeconfig)
 	if err != nil {
@@ -125,7 +137,7 @@ func runOperator(o operatorOptions) error {
 	if err != nil {
 		return fmt.Errorf("creating Milo user client: %w", err)
 	}
-	if err := controller.Setup(ctx, mgr, controller.Options{Users: users, Files: files, Retention: o.attachmentRetention}); err != nil {
+	if err := controller.Setup(ctx, mgr, controller.Options{Users: users, Files: files, Retention: o.attachmentRetention, Digest: o.digest}); err != nil {
 		return fmt.Errorf("setting up controllers: %w", err)
 	}
 

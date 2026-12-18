@@ -42,6 +42,7 @@ spec:
         - --leader-election-namespace=$(POD_NAMESPACE)
         - --webhook-cert-dir=/etc/kubernetes/pki/webhook
         - --attachments-bucket=$(ATTACHMENTS_BUCKET)
+        - --portal-url=$(PORTAL_URL)
         - --zap-encoder=json
         env:
         - name: ATTACHMENTS_BUCKET
@@ -49,6 +50,11 @@ spec:
             configMapKeyRef:
               name: feedback-config
               key: attachments-bucket
+        - name: PORTAL_URL
+          valueFrom:
+            configMapKeyRef:
+              name: feedback-config
+              key: portal-url
         - name: POD_NAMESPACE
           valueFrom:
             fieldRef:
