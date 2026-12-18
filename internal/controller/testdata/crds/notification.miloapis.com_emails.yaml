@@ -1,0 +1,23 @@
+# A stand-in for Milo's Email CRD, so envtest can store the digest emails the
+# operator creates. It accepts any fields: the operator's tests check what it
+# writes, and Milo validates the real thing.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: emails.notification.miloapis.com
+spec:
+  group: notification.miloapis.com
+  names:
+    kind: Email
+    listKind: EmailList
+    plural: emails
+    singular: email
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        x-kubernetes-preserve-unknown-fields: true

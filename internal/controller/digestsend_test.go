@@ -341,3 +341,51 @@ func TestDigestOffWithoutPortalURL(t *testing.T) {
 		t.Fatal("cleared the digest")
 	}
 }
+
+// Against a real API server, with the CRDs as generated: one send creates
+// the Email, clears the digest and records the send in its status.
+func TestDigestSendAgainstAPIServer(t *testing.T) {
+	now := &clock{now: time.Now().UTC()}
+	hour := now.Now().Hour()
+	c := startWith(t, now, func(o *Options) {
+		o.Digest = DigestEmail{Hour: hour, PortalURL: "https://cloud.example.com", Namespace: "milo-system", Template: "feedback-digest"}
+	})
+	ctx := context.Background()
+	ns := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "milo-system"}}}
+	if err := c.Create(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	p := post("datum-cloud.enhancements.7", "Object storage", false)
+	status := p.Status
+	if err := c.Create(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	p.Status = status
+	if err := c.Status().Update(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	day := digestDay(now.Now(), hour)
+	if err := c.Create(ctx, digest("u1", v1.DigestItem{Event: v1.DigestEventPickedUp, Post: p.Name, At: at(day.Add(-time.Hour))})); err != nil {
+		t.Fatal(err)
+	}
+
+	name := digestEmailName("u1", day)
+	eventually(t, "digest sent and recorded", func() error {
+		e := &unstructured.Unstructured{}
+		e.SetGroupVersionKind(emailGVK)
+		if err := c.Get(ctx, client.ObjectKey{Namespace: "milo-system", Name: name}, e); err != nil {
+			return err
+		}
+		var d v1.FeedbackDigest
+		if err := c.Get(ctx, client.ObjectKey{Name: "u1"}, &d); err != nil {
+			return err
+		}
+		if len(d.Spec.Items) != 0 {
+			return errorf("digest still holds its items")
+		}
+		if d.Status.LastEmail != name || d.Status.LastSentAt == nil {
+			return errorf("status not recorded: " + fmt.Sprintf("%+v", d.Status))
+		}
+		return nil
+	})
+}

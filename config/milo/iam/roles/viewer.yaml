@@ -39,6 +39,7 @@ spec:
     - feedback.miloapis.com/feedbackdigests.get
     - feedback.miloapis.com/feedbackdigests.list
     - feedback.miloapis.com/feedbackdigests.watch
+    - feedback.miloapis.com/feedbackdigests/status.get
     - feedback.miloapis.com/securityacknowledgements.get
     - feedback.miloapis.com/securityacknowledgements.list
     - feedback.miloapis.com/securityacknowledgements.watch

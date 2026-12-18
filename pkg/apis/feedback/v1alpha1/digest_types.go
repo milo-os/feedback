@@ -23,6 +23,7 @@ const (
 // operator clears it once the digest Email is created.
 //
 // +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster
 // +kubebuilder:metadata:annotations="discovery.miloapis.com/parent-contexts=Platform"
 // +kubebuilder:printcolumn:name="Items",type=integer,JSONPath=`.spec.itemCount`
