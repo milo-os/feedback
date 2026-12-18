@@ -26,8 +26,7 @@ syncs posts from GitHub issues, releases from milestones and changelog
 entries from discussions, on a periodic sweep and from webhooks that
 `feedback-webhook` queues, and with `--write-back` creates the issues for
 approved submissions and writes vote totals to the project. The rest of
-triage (after its security check) and sending the digest email are tracked
-as sub-issues of the epics.
+triage (after its security check) is tracked as sub-issues of the epics.
 
 | Resource | Who writes it | Who reads it |
 | --- | --- | --- |
@@ -88,6 +87,38 @@ decided on a `SubmissionReview`.
   - `Approved` waits until feedback-sync creates the GitHub issue and syncs a post annotated `feedback.miloapis.com/submission: <name>`. It then links the submission to that post and has the submitter follow (`reason: submitted`) and vote.
   - **Telling the submitter.** Once the decision is carried out, one line is added to the submitter's `FeedbackDigest`: `approved` with the post their feedback became, `merged` with the post it was merged into, or `rejected` with the submission, whose status has the reason. It is dated `reviewedAt`. An approval is only told once its post exists. `MoveToSecurity` adds nothing, and neither does anything for a user with `digestEmails: false`. A line for a post replaces an earlier line for that post, as delivery events do.
   - The `Applied` condition and `status.applied` record when the decision has been fully carried out. The line is queued just before, and a review that is already applied is never looked at again, so a restart or a retry doesn't tell anyone twice, and decisions made before this was added aren't announced.
+
+## Digest email
+
+The operator sends each user at most one email a day about what changed in
+their `FeedbackDigest`: their own feedback (approved, merged, or not taken
+forward with the reason staff gave) and the posts they follow (picked up,
+part shipped, released, closed). It is a Milo `Email` made from the
+`feedback-digest` `EmailTemplate` in `config/milo/notification`, sent to
+the user the digest is named after.
+
+- **When.** A digest day starts at `--digest-hour` UTC (15 by default). A
+  digest is sent once a day starts if it holds an item queued before then,
+  so nobody gets an email on a day nothing changed. One missed because the
+  operator was down goes out when it is back.
+- **Once.** The `Email` is named `feedback-digest-<user>-<YYYYMMDD>` for the
+  day, so a day never gets two, and its `feedback.miloapis.com/digest-items`
+  annotation lists the items it covers. The digest is then cleared of
+  exactly those items, and `status.lastSentAt` and `status.lastEmail` are
+  set. A crash in between finds the `Email` next time and only clears.
+  Items queued after it was made wait for the next day.
+- **What it says.** Lines are built at send time, linking to the post in the
+  cloud portal (`--portal-url`), and to the changelog entry on GitHub for
+  part-shipped and released. A post that is gone or hidden by then is left
+  out, since followers can't open it. Each list shows up to 10 lines, then
+  "and N more" linking to My feedback. A digest with nothing left to say,
+  or whose user turned `digestEmails` off after the items were queued, is
+  cleared without an email.
+- **Ways out.** Every email links to My feedback and to the user's
+  notification settings in the portal (`/account/notifications`), where
+  they can unfollow posts and turn the emails off.
+- **Off by default.** With no `--portal-url` (the `portal-url` key of
+  `feedback-config`), nothing is sent and digests keep growing as before.
 
 ## GitHub sync
 
@@ -717,7 +748,8 @@ context.
 Not covered: real GitHub (the fake models what our queries ask for; see
 `test/fakegithub/doc.go` for what it doesn't), Milo IAM, activity and
 search (their services don't run in test-infra), and sending the
-digest (nothing sends it yet).
+digest (Milo's email service doesn't run there either; the operator's unit
+tests cover it, and check the template against what it sends).
 
 ### Running the operator by hand
 

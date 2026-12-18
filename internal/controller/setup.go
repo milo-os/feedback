@@ -32,6 +32,8 @@ type Options struct {
 	// Retention is how long a decided submission keeps its attachments.
 	// Zero keeps them until the submission is deleted.
 	Retention time.Duration
+	// Digest configures the daily digest email. A zero value doesn't send.
+	Digest DigestEmail
 }
 
 func (o Options) now() time.Time {
@@ -55,6 +57,7 @@ func Setup(ctx context.Context, mgr ctrl.Manager, o Options) error {
 		&ReviewReconciler{Client: c},
 		&SecurityReportReconciler{Client: c, Options: o},
 		&MoveReconciler{Client: c, Options: o},
+		&DigestSendReconciler{Client: c, Options: o, Email: o.Digest},
 	} {
 		if err := r.SetupWithManager(mgr); err != nil {
 			return err

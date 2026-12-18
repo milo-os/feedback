@@ -1,0 +1,358 @@
+# The daily feedback digest. The operator fills it (internal/controller/digestsend.go):
+# each list has DigestLines numbered slots, and unused slots are left out of the
+# Email, so every slot is optional and guarded with {{if}}.
+apiVersion: notification.miloapis.com/v1alpha1
+kind: EmailTemplate
+metadata:
+  name: feedback-digest
+spec:
+  subject: What's new with your Datum feedback
+  htmlBody: |
+    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5;color:#111;max-width:560px">
+    <p style="margin:0 0 8px">Here's what changed with your Datum feedback since we last wrote.</p>
+    {{if .Feedback1Title}}
+    <h2 style="font-size:16px;margin:24px 0 8px">Your feedback</h2>
+    <ul style="padding-left:20px;margin:0">
+    {{if .Feedback1Title}}<li style="margin:0 0 8px"><a href="{{.Feedback1URL}}" style="color:#2563eb;text-decoration:underline">{{.Feedback1Title}}</a><br><span style="color:#555">{{.Feedback1Note}}</span></li>{{end}}
+    {{if .Feedback2Title}}<li style="margin:0 0 8px"><a href="{{.Feedback2URL}}" style="color:#2563eb;text-decoration:underline">{{.Feedback2Title}}</a><br><span style="color:#555">{{.Feedback2Note}}</span></li>{{end}}
+    {{if .Feedback3Title}}<li style="margin:0 0 8px"><a href="{{.Feedback3URL}}" style="color:#2563eb;text-decoration:underline">{{.Feedback3Title}}</a><br><span style="color:#555">{{.Feedback3Note}}</span></li>{{end}}
+    {{if .Feedback4Title}}<li style="margin:0 0 8px"><a href="{{.Feedback4URL}}" style="color:#2563eb;text-decoration:underline">{{.Feedback4Title}}</a><br><span style="color:#555">{{.Feedback4Note}}</span></li>{{end}}
+    {{if .Feedback5Title}}<li style="margin:0 0 8px"><a href="{{.Feedback5URL}}" style="color:#2563eb;text-decoration:underline">{{.Feedback5Title}}</a><br><span style="color:#555">{{.Feedback5Note}}</span></li>{{end}}
+    {{if .Feedback6Title}}<li style="margin:0 0 8px"><a href="{{.Feedback6URL}}" style="color:#2563eb;text-decoration:underline">{{.Feedback6Title}}</a><br><span style="color:#555">{{.Feedback6Note}}</span></li>{{end}}
+    {{if .Feedback7Title}}<li style="margin:0 0 8px"><a href="{{.Feedback7URL}}" style="color:#2563eb;text-decoration:underline">{{.Feedback7Title}}</a><br><span style="color:#555">{{.Feedback7Note}}</span></li>{{end}}
+    {{if .Feedback8Title}}<li style="margin:0 0 8px"><a href="{{.Feedback8URL}}" style="color:#2563eb;text-decoration:underline">{{.Feedback8Title}}</a><br><span style="color:#555">{{.Feedback8Note}}</span></li>{{end}}
+    {{if .Feedback9Title}}<li style="margin:0 0 8px"><a href="{{.Feedback9URL}}" style="color:#2563eb;text-decoration:underline">{{.Feedback9Title}}</a><br><span style="color:#555">{{.Feedback9Note}}</span></li>{{end}}
+    {{if .Feedback10Title}}<li style="margin:0 0 8px"><a href="{{.Feedback10URL}}" style="color:#2563eb;text-decoration:underline">{{.Feedback10Title}}</a><br><span style="color:#555">{{.Feedback10Note}}</span></li>{{end}}
+    {{if .FeedbackMore}}<li style="margin:0 0 8px"><a href="{{.MyFeedbackURL}}" style="color:#2563eb;text-decoration:underline">{{.FeedbackMore}}</a></li>{{end}}
+    </ul>
+    {{end}}
+    {{if .Following1Title}}
+    <h2 style="font-size:16px;margin:24px 0 8px">Posts you follow</h2>
+    <ul style="padding-left:20px;margin:0">
+    {{if .Following1Title}}<li style="margin:0 0 8px"><a href="{{.Following1URL}}" style="color:#2563eb;text-decoration:underline">{{.Following1Title}}</a><br><span style="color:#555">{{.Following1Note}}</span>{{if .Following1ShippedURL}} · <a href="{{.Following1ShippedURL}}" style="color:#2563eb;text-decoration:underline">What shipped</a>{{end}}</li>{{end}}
+    {{if .Following2Title}}<li style="margin:0 0 8px"><a href="{{.Following2URL}}" style="color:#2563eb;text-decoration:underline">{{.Following2Title}}</a><br><span style="color:#555">{{.Following2Note}}</span>{{if .Following2ShippedURL}} · <a href="{{.Following2ShippedURL}}" style="color:#2563eb;text-decoration:underline">What shipped</a>{{end}}</li>{{end}}
+    {{if .Following3Title}}<li style="margin:0 0 8px"><a href="{{.Following3URL}}" style="color:#2563eb;text-decoration:underline">{{.Following3Title}}</a><br><span style="color:#555">{{.Following3Note}}</span>{{if .Following3ShippedURL}} · <a href="{{.Following3ShippedURL}}" style="color:#2563eb;text-decoration:underline">What shipped</a>{{end}}</li>{{end}}
+    {{if .Following4Title}}<li style="margin:0 0 8px"><a href="{{.Following4URL}}" style="color:#2563eb;text-decoration:underline">{{.Following4Title}}</a><br><span style="color:#555">{{.Following4Note}}</span>{{if .Following4ShippedURL}} · <a href="{{.Following4ShippedURL}}" style="color:#2563eb;text-decoration:underline">What shipped</a>{{end}}</li>{{end}}
+    {{if .Following5Title}}<li style="margin:0 0 8px"><a href="{{.Following5URL}}" style="color:#2563eb;text-decoration:underline">{{.Following5Title}}</a><br><span style="color:#555">{{.Following5Note}}</span>{{if .Following5ShippedURL}} · <a href="{{.Following5ShippedURL}}" style="color:#2563eb;text-decoration:underline">What shipped</a>{{end}}</li>{{end}}
+    {{if .Following6Title}}<li style="margin:0 0 8px"><a href="{{.Following6URL}}" style="color:#2563eb;text-decoration:underline">{{.Following6Title}}</a><br><span style="color:#555">{{.Following6Note}}</span>{{if .Following6ShippedURL}} · <a href="{{.Following6ShippedURL}}" style="color:#2563eb;text-decoration:underline">What shipped</a>{{end}}</li>{{end}}
+    {{if .Following7Title}}<li style="margin:0 0 8px"><a href="{{.Following7URL}}" style="color:#2563eb;text-decoration:underline">{{.Following7Title}}</a><br><span style="color:#555">{{.Following7Note}}</span>{{if .Following7ShippedURL}} · <a href="{{.Following7ShippedURL}}" style="color:#2563eb;text-decoration:underline">What shipped</a>{{end}}</li>{{end}}
+    {{if .Following8Title}}<li style="margin:0 0 8px"><a href="{{.Following8URL}}" style="color:#2563eb;text-decoration:underline">{{.Following8Title}}</a><br><span style="color:#555">{{.Following8Note}}</span>{{if .Following8ShippedURL}} · <a href="{{.Following8ShippedURL}}" style="color:#2563eb;text-decoration:underline">What shipped</a>{{end}}</li>{{end}}
+    {{if .Following9Title}}<li style="margin:0 0 8px"><a href="{{.Following9URL}}" style="color:#2563eb;text-decoration:underline">{{.Following9Title}}</a><br><span style="color:#555">{{.Following9Note}}</span>{{if .Following9ShippedURL}} · <a href="{{.Following9ShippedURL}}" style="color:#2563eb;text-decoration:underline">What shipped</a>{{end}}</li>{{end}}
+    {{if .Following10Title}}<li style="margin:0 0 8px"><a href="{{.Following10URL}}" style="color:#2563eb;text-decoration:underline">{{.Following10Title}}</a><br><span style="color:#555">{{.Following10Note}}</span>{{if .Following10ShippedURL}} · <a href="{{.Following10ShippedURL}}" style="color:#2563eb;text-decoration:underline">What shipped</a>{{end}}</li>{{end}}
+    {{if .FollowingMore}}<li style="margin:0 0 8px"><a href="{{.MyFeedbackURL}}" style="color:#2563eb;text-decoration:underline">{{.FollowingMore}}</a></li>{{end}}
+    </ul>
+    {{end}}
+    <p style="margin:24px 0 0;color:#555;font-size:12px">You get this email on days when something you sent or follow changes. <a href="{{.MyFeedbackURL}}" style="color:#555">See all your feedback</a>, or <a href="{{.SettingsURL}}" style="color:#555">unfollow posts or turn these emails off</a>.</p>
+    </div>
+  textBody: |
+    Here's what changed with your Datum feedback since we last wrote.
+
+    {{if .Feedback1Title}}
+    Your feedback
+
+    {{if .Feedback1Title}}- {{.Feedback1Title}}: {{.Feedback1Note}}
+      {{.Feedback1URL}}
+    {{end}}
+    {{if .Feedback2Title}}- {{.Feedback2Title}}: {{.Feedback2Note}}
+      {{.Feedback2URL}}
+    {{end}}
+    {{if .Feedback3Title}}- {{.Feedback3Title}}: {{.Feedback3Note}}
+      {{.Feedback3URL}}
+    {{end}}
+    {{if .Feedback4Title}}- {{.Feedback4Title}}: {{.Feedback4Note}}
+      {{.Feedback4URL}}
+    {{end}}
+    {{if .Feedback5Title}}- {{.Feedback5Title}}: {{.Feedback5Note}}
+      {{.Feedback5URL}}
+    {{end}}
+    {{if .Feedback6Title}}- {{.Feedback6Title}}: {{.Feedback6Note}}
+      {{.Feedback6URL}}
+    {{end}}
+    {{if .Feedback7Title}}- {{.Feedback7Title}}: {{.Feedback7Note}}
+      {{.Feedback7URL}}
+    {{end}}
+    {{if .Feedback8Title}}- {{.Feedback8Title}}: {{.Feedback8Note}}
+      {{.Feedback8URL}}
+    {{end}}
+    {{if .Feedback9Title}}- {{.Feedback9Title}}: {{.Feedback9Note}}
+      {{.Feedback9URL}}
+    {{end}}
+    {{if .Feedback10Title}}- {{.Feedback10Title}}: {{.Feedback10Note}}
+      {{.Feedback10URL}}
+    {{end}}
+    {{if .FeedbackMore}}- {{.FeedbackMore}}: {{.MyFeedbackURL}}
+    {{end}}
+    {{end}}
+    {{if .Following1Title}}
+    Posts you follow
+
+    {{if .Following1Title}}- {{.Following1Title}}: {{.Following1Note}}
+      {{.Following1URL}}{{if .Following1ShippedURL}}
+      What shipped: {{.Following1ShippedURL}}{{end}}
+    {{end}}
+    {{if .Following2Title}}- {{.Following2Title}}: {{.Following2Note}}
+      {{.Following2URL}}{{if .Following2ShippedURL}}
+      What shipped: {{.Following2ShippedURL}}{{end}}
+    {{end}}
+    {{if .Following3Title}}- {{.Following3Title}}: {{.Following3Note}}
+      {{.Following3URL}}{{if .Following3ShippedURL}}
+      What shipped: {{.Following3ShippedURL}}{{end}}
+    {{end}}
+    {{if .Following4Title}}- {{.Following4Title}}: {{.Following4Note}}
+      {{.Following4URL}}{{if .Following4ShippedURL}}
+      What shipped: {{.Following4ShippedURL}}{{end}}
+    {{end}}
+    {{if .Following5Title}}- {{.Following5Title}}: {{.Following5Note}}
+      {{.Following5URL}}{{if .Following5ShippedURL}}
+      What shipped: {{.Following5ShippedURL}}{{end}}
+    {{end}}
+    {{if .Following6Title}}- {{.Following6Title}}: {{.Following6Note}}
+      {{.Following6URL}}{{if .Following6ShippedURL}}
+      What shipped: {{.Following6ShippedURL}}{{end}}
+    {{end}}
+    {{if .Following7Title}}- {{.Following7Title}}: {{.Following7Note}}
+      {{.Following7URL}}{{if .Following7ShippedURL}}
+      What shipped: {{.Following7ShippedURL}}{{end}}
+    {{end}}
+    {{if .Following8Title}}- {{.Following8Title}}: {{.Following8Note}}
+      {{.Following8URL}}{{if .Following8ShippedURL}}
+      What shipped: {{.Following8ShippedURL}}{{end}}
+    {{end}}
+    {{if .Following9Title}}- {{.Following9Title}}: {{.Following9Note}}
+      {{.Following9URL}}{{if .Following9ShippedURL}}
+      What shipped: {{.Following9ShippedURL}}{{end}}
+    {{end}}
+    {{if .Following10Title}}- {{.Following10Title}}: {{.Following10Note}}
+      {{.Following10URL}}{{if .Following10ShippedURL}}
+      What shipped: {{.Following10ShippedURL}}{{end}}
+    {{end}}
+    {{if .FollowingMore}}- {{.FollowingMore}}: {{.MyFeedbackURL}}
+    {{end}}
+    {{end}}
+    You get this email on days when something you sent or follow changes.
+    See all your feedback: {{.MyFeedbackURL}}
+    Unfollow posts or turn these emails off: {{.SettingsURL}}
+
+  variables:
+    - name: MyFeedbackURL
+      required: true
+      type: url
+    - name: SettingsURL
+      required: true
+      type: url
+    - name: Feedback1Title
+      required: false
+      type: string
+    - name: Feedback1Note
+      required: false
+      type: string
+    - name: Feedback1URL
+      required: false
+      type: url
+    - name: Feedback2Title
+      required: false
+      type: string
+    - name: Feedback2Note
+      required: false
+      type: string
+    - name: Feedback2URL
+      required: false
+      type: url
+    - name: Feedback3Title
+      required: false
+      type: string
+    - name: Feedback3Note
+      required: false
+      type: string
+    - name: Feedback3URL
+      required: false
+      type: url
+    - name: Feedback4Title
+      required: false
+      type: string
+    - name: Feedback4Note
+      required: false
+      type: string
+    - name: Feedback4URL
+      required: false
+      type: url
+    - name: Feedback5Title
+      required: false
+      type: string
+    - name: Feedback5Note
+      required: false
+      type: string
+    - name: Feedback5URL
+      required: false
+      type: url
+    - name: Feedback6Title
+      required: false
+      type: string
+    - name: Feedback6Note
+      required: false
+      type: string
+    - name: Feedback6URL
+      required: false
+      type: url
+    - name: Feedback7Title
+      required: false
+      type: string
+    - name: Feedback7Note
+      required: false
+      type: string
+    - name: Feedback7URL
+      required: false
+      type: url
+    - name: Feedback8Title
+      required: false
+      type: string
+    - name: Feedback8Note
+      required: false
+      type: string
+    - name: Feedback8URL
+      required: false
+      type: url
+    - name: Feedback9Title
+      required: false
+      type: string
+    - name: Feedback9Note
+      required: false
+      type: string
+    - name: Feedback9URL
+      required: false
+      type: url
+    - name: Feedback10Title
+      required: false
+      type: string
+    - name: Feedback10Note
+      required: false
+      type: string
+    - name: Feedback10URL
+      required: false
+      type: url
+    - name: FeedbackMore
+      required: false
+      type: string
+    - name: Following1Title
+      required: false
+      type: string
+    - name: Following1Note
+      required: false
+      type: string
+    - name: Following1URL
+      required: false
+      type: url
+    - name: Following1ShippedURL
+      required: false
+      type: url
+    - name: Following2Title
+      required: false
+      type: string
+    - name: Following2Note
+      required: false
+      type: string
+    - name: Following2URL
+      required: false
+      type: url
+    - name: Following2ShippedURL
+      required: false
+      type: url
+    - name: Following3Title
+      required: false
+      type: string
+    - name: Following3Note
+      required: false
+      type: string
+    - name: Following3URL
+      required: false
+      type: url
+    - name: Following3ShippedURL
+      required: false
+      type: url
+    - name: Following4Title
+      required: false
+      type: string
+    - name: Following4Note
+      required: false
+      type: string
+    - name: Following4URL
+      required: false
+      type: url
+    - name: Following4ShippedURL
+      required: false
+      type: url
+    - name: Following5Title
+      required: false
+      type: string
+    - name: Following5Note
+      required: false
+      type: string
+    - name: Following5URL
+      required: false
+      type: url
+    - name: Following5ShippedURL
+      required: false
+      type: url
+    - name: Following6Title
+      required: false
+      type: string
+    - name: Following6Note
+      required: false
+      type: string
+    - name: Following6URL
+      required: false
+      type: url
+    - name: Following6ShippedURL
+      required: false
+      type: url
+    - name: Following7Title
+      required: false
+      type: string
+    - name: Following7Note
+      required: false
+      type: string
+    - name: Following7URL
+      required: false
+      type: url
+    - name: Following7ShippedURL
+      required: false
+      type: url
+    - name: Following8Title
+      required: false
+      type: string
+    - name: Following8Note
+      required: false
+      type: string
+    - name: Following8URL
+      required: false
+      type: url
+    - name: Following8ShippedURL
+      required: false
+      type: url
+    - name: Following9Title
+      required: false
+      type: string
+    - name: Following9Note
+      required: false
+      type: string
+    - name: Following9URL
+      required: false
+      type: url
+    - name: Following9ShippedURL
+      required: false
+      type: url
+    - name: Following10Title
+      required: false
+      type: string
+    - name: Following10Note
+      required: false
+      type: string
+    - name: Following10URL
+      required: false
+      type: url
+    - name: Following10ShippedURL
+      required: false
+      type: url
+    - name: FollowingMore
+      required: false
+      type: string
