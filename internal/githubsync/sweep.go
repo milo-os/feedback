@@ -892,7 +892,15 @@ func (r *SourceReconciler) Sweep(ctx context.Context, src *v1.FeedbackSource) (i
 	prefix := strings.ToLower(gh.Org) + "."
 	for i := range posts.Items {
 		p := &posts.Items[i]
-		if seen[p.Name] || p.DeletionTimestamp != nil || exists[p.Status.MergedInto] || !ownedBy(p, gh.Org, prefix) {
+		if seen[p.Name] || p.DeletionTimestamp != nil || !ownedBy(p, gh.Org, prefix) {
+			continue
+		}
+		if exists[p.Status.MergedInto] {
+			if p.Labels[v1.SearchTenantLabel] != v1.SearchTenantRoot {
+				if err := r.Syncer.labelMerged(ctx, p.Name); err != nil {
+					itemErrs = append(itemErrs, err)
+				}
+			}
 			continue
 		}
 		repo, number, ok := IssueRef(p)

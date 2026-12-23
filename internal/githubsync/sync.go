@@ -629,6 +629,24 @@ func (s *Syncer) markMoved(ctx context.Context, name, target string) (Result, er
 	return res, err
 }
 
+func (s *Syncer) labelMerged(ctx context.Context, name string) error {
+	defer s.lock(name)()
+	var post v1.Post
+	if err := s.reader().Get(ctx, client.ObjectKey{Name: name}, &post); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if post.DeletionTimestamp != nil || post.Status.MergedInto == "" {
+		return nil
+	}
+	labels := syncLabels(post.Labels)
+	labels[v1.SearchTenantLabel] = v1.SearchTenantRoot
+	_, err := s.update(ctx, &post, labels, fromPost(&post.Status), Updated)
+	if errors.Is(err, errGone) {
+		return nil
+	}
+	return err
+}
+
 // remove deletes a post that no longer matches, if there is one. The
 // operator keeps its votes for 30 days in case it comes back.
 func (s *Syncer) remove(ctx context.Context, name, why string) (Result, error) {
