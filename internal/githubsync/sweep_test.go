@@ -228,6 +228,18 @@ func TestSweepRetriesOnlyTheStatus(t *testing.T) {
 	}
 }
 
+func dropSearchLabel(t *testing.T, c client.Client, name string) {
+	t.Helper()
+	p := getPost(t, c, name)
+	delete(p.Labels, v1.SearchTenantLabel)
+	if err := c.Update(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := getPost(t, c, name).Labels[v1.SearchTenantLabel]; ok {
+		t.Fatalf("post %s still has the search label", name)
+	}
+}
+
 // TestSweepLeavesMergedPosts: a transferred issue's old post isn't re-read
 // on every sweep or counted as synced.
 func TestSweepLeavesMergedPosts(t *testing.T) {
@@ -248,6 +260,7 @@ func TestSweepLeavesMergedPosts(t *testing.T) {
 	gh.issues[old] = &moved
 	gh.mu.Unlock()
 	syncIssue(t, s, src, is, Moved)
+	dropSearchLabel(t, c, v1.PostName(is.Org, is.Repo, is.Number))
 
 	gh.fail[old] = errors.New("re-read the merged post")
 	_, got := reconcileSource(t, r, src)
@@ -260,6 +273,8 @@ func TestSweepLeavesMergedPosts(t *testing.T) {
 	}
 	if p := getPost(t, c, v1.PostName(is.Org, is.Repo, is.Number)); p.Status.MergedInto == "" {
 		t.Error("the old post is no longer merged")
+	} else if p.Labels[v1.SearchTenantLabel] != "platform" || p.Labels[v1.LabelState] != "closed" || p.Status.Title != is.Title {
+		t.Errorf("the old post has labels %v and title %q, want the search label added and the rest kept", p.Labels, p.Status.Title)
 	}
 
 	// The new location stops matching, so its post goes. The old post would

@@ -564,7 +564,7 @@ func (s *Syncer) syncChangelogFileEntry(ctx context.Context, src *v1.FeedbackSou
 		IssueRefs:   refNames,
 		GitHub:      link,
 	}
-	labels := map[string]string{v1.LabelOrg: strings.ToLower(gh.Org)}
+	labels := map[string]string{v1.LabelOrg: strings.ToLower(gh.Org), v1.SearchTenantLabel: v1.SearchTenantRoot}
 	for _, c := range categories {
 		labels[v1.CategoryLabelPrefix+c] = ""
 	}

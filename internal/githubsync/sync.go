@@ -614,6 +614,7 @@ func (s *Syncer) markMoved(ctx context.Context, name, target string) (Result, er
 	}
 	labels := syncLabels(post.Labels)
 	labels[v1.LabelState] = string(v1.PostStateClosed)
+	labels[v1.SearchTenantLabel] = v1.SearchTenantRoot
 	st := fromPost(&post.Status)
 	st.State = v1.PostStateClosed
 	st.MergedInto = target
@@ -626,6 +627,24 @@ func (s *Syncer) markMoved(ctx context.Context, name, target string) (Result, er
 		logf.FromContext(ctx).Info("Marked a transferred issue's post as merged", "post", name, "into", target)
 	}
 	return res, err
+}
+
+func (s *Syncer) labelMerged(ctx context.Context, name string) error {
+	defer s.lock(name)()
+	var post v1.Post
+	if err := s.reader().Get(ctx, client.ObjectKey{Name: name}, &post); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if post.DeletionTimestamp != nil || post.Status.MergedInto == "" {
+		return nil
+	}
+	labels := syncLabels(post.Labels)
+	labels[v1.SearchTenantLabel] = v1.SearchTenantRoot
+	_, err := s.update(ctx, &post, labels, fromPost(&post.Status), Updated)
+	if errors.Is(err, errGone) {
+		return nil
+	}
+	return err
 }
 
 // remove deletes a post that no longer matches, if there is one. The
@@ -657,7 +676,7 @@ func (s *Syncer) remove(ctx context.Context, name, why string) (Result, error) {
 func syncLabels(labels map[string]string) map[string]string {
 	out := map[string]string{}
 	for k, v := range labels {
-		if k == v1.LabelOrg || k == v1.LabelState || strings.HasPrefix(k, v1.CategoryLabelPrefix) {
+		if k == v1.LabelOrg || k == v1.LabelState || k == v1.SearchTenantLabel || strings.HasPrefix(k, v1.CategoryLabelPrefix) {
 			out[k] = v
 		}
 	}

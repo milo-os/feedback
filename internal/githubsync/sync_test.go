@@ -535,6 +535,7 @@ func TestSyncCreatesThenSkipsNoOps(t *testing.T) {
 		v1.LabelState:                      "in-progress",
 		v1.CategoryLabelPrefix + "build":   "",
 		v1.CategoryLabelPrefix + "deliver": "",
+		v1.SearchTenantLabel:               "platform",
 	}
 	if !sameLabels(p.Labels, wantLabels) {
 		t.Errorf("labels = %v, want %v", p.Labels, wantLabels)
@@ -621,6 +622,7 @@ func TestSyncUpdates(t *testing.T) {
 		v1.LabelState:                    "shipped",
 		v1.CategoryLabelPrefix + "build": "",
 		v1.LabelStage:                    "picked-up",
+		v1.SearchTenantLabel:             "platform",
 	}
 	if !sameLabels(p.Labels, wantLabels) {
 		t.Errorf("labels = %v, want %v", p.Labels, wantLabels)
@@ -727,6 +729,7 @@ func TestSyncTransferredIssue(t *testing.T) {
 	gh.mu.Lock()
 	gh.issues[key(is.Org, is.Repo, is.Number)] = &moved
 	gh.mu.Unlock()
+	dropSearchLabel(t, c, old)
 	syncIssue(t, s, src, is, Moved)
 
 	target := v1.PostName(moved.Org, moved.Repo, moved.Number)
@@ -736,7 +739,7 @@ func TestSyncTransferredIssue(t *testing.T) {
 	// The old post stays, merged into the new one, so the operator moves its
 	// votes and follows there.
 	p := getPost(t, c, old)
-	if p.Status.MergedInto != target || p.Status.State != v1.PostStateClosed || p.Labels[v1.LabelState] != "closed" {
+	if p.Status.MergedInto != target || p.Status.State != v1.PostStateClosed || p.Labels[v1.LabelState] != "closed" || p.Labels[v1.SearchTenantLabel] != "platform" {
 		t.Errorf("old post: mergedInto %q, state %q, labels %v; want merged into %s and closed", p.Status.MergedInto, p.Status.State, p.Labels, target)
 	}
 	if p.Status.Title != is.Title || p.Status.GitHub.Number != 5 {

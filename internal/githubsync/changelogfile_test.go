@@ -224,7 +224,7 @@ func TestChangelogFileSweep(t *testing.T) {
 		!slices.Equal(got.Status.IssueRefs, []string{strings.ToLower(org) + "/roadmap#1", strings.ToLower(org) + "/roadmap#2"}) {
 		t.Errorf("posts %v, refs %v", got.Status.Posts, got.Status.IssueRefs)
 	}
-	if !slices.Equal(got.Status.Categories, []string{"deliver"}) || got.Labels[v1.CategoryLabelPrefix+"deliver"] != "" || got.Labels[v1.LabelOrg] != strings.ToLower(org) {
+	if !slices.Equal(got.Status.Categories, []string{"deliver"}) || got.Labels[v1.CategoryLabelPrefix+"deliver"] != "" || got.Labels[v1.LabelOrg] != strings.ToLower(org) || got.Labels[v1.SearchTenantLabel] != "platform" {
 		t.Errorf("categories %v, labels %v", got.Status.Categories, got.Labels)
 	}
 	if b := got.Status.BodyHTML; !strings.Contains(b, `href="https://docs.example.com/domain-dns/dns"`) || strings.Contains(b, "Record sets") || strings.Contains(b, "docs writers") {

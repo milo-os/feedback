@@ -115,7 +115,7 @@ func (s *Syncer) desiredChangelogEntry(ctx context.Context, src *v1.FeedbackSour
 		Reactions:   v1.ChangelogReactions{ThumbsUp: int32(d.ThumbsUp)},
 		GitHub:      &v1.GitHubLink{URL: d.URL, Number: d.Number, UpdatedAt: syncedTime(d.UpdatedAt)},
 	}
-	labels := map[string]string{v1.LabelOrg: strings.ToLower(gh.Org)}
+	labels := map[string]string{v1.LabelOrg: strings.ToLower(gh.Org), v1.SearchTenantLabel: v1.SearchTenantRoot}
 	for _, c := range categories {
 		labels[v1.CategoryLabelPrefix+c] = ""
 	}

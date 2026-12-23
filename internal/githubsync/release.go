@@ -116,7 +116,7 @@ func (s *Syncer) desiredRelease(ctx context.Context, src *v1.FeedbackSource, m *
 		st.DueOn = m.DueOn.UTC().Format("2006-01-02")
 	}
 	w.keep, w.status = true, st
-	w.labels = map[string]string{v1.LabelOrg: strings.ToLower(gh.Org)}
+	w.labels = map[string]string{v1.LabelOrg: strings.ToLower(gh.Org), v1.SearchTenantLabel: v1.SearchTenantRoot}
 	return w, nil
 }
 

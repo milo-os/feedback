@@ -333,7 +333,7 @@ func TestReleaseSync(t *testing.T) {
 	if diff := cmpStatus(got.Status, want); diff != "" {
 		t.Errorf("status: %s", diff)
 	}
-	if got.Labels[v1.LabelOrg] != org {
+	if got.Labels[v1.LabelOrg] != org || got.Labels[v1.SearchTenantLabel] != "platform" {
 		t.Errorf("labels = %v", got.Labels)
 	}
 	if html := got.Status.DescriptionHTML; !strings.Contains(html, "<strong>this</strong>") || strings.Contains(html, "script") || strings.Contains(html, "raw HTML") {
@@ -789,7 +789,7 @@ func TestChangelogEntrySync(t *testing.T) {
 	if strings.Contains(got.Status.BodyHTML, "script") {
 		t.Errorf("body not sanitised: %s", got.Status.BodyHTML)
 	}
-	wantLabels := map[string]string{v1.LabelOrg: org, v1.CategoryLabelPrefix + "deliver": "", v1.CategoryLabelPrefix + "experience": ""}
+	wantLabels := map[string]string{v1.LabelOrg: org, v1.CategoryLabelPrefix + "deliver": "", v1.CategoryLabelPrefix + "experience": "", v1.SearchTenantLabel: "platform"}
 	if !reflect.DeepEqual(got.Labels, wantLabels) {
 		t.Errorf("labels = %v, want %v", got.Labels, wantLabels)
 	}
@@ -806,7 +806,7 @@ func TestChangelogEntrySync(t *testing.T) {
 	if !slices.Equal(got.Status.Categories, []string{"build"}) || got.Status.Reactions.ThumbsUp != 5 {
 		t.Errorf("categories = %v, 👍 = %d", got.Status.Categories, got.Status.Reactions.ThumbsUp)
 	}
-	if _, ok := got.Labels[v1.CategoryLabelPrefix+"deliver"]; ok || len(got.Labels) != 2 {
+	if _, ok := got.Labels[v1.CategoryLabelPrefix+"deliver"]; ok || len(got.Labels) != 3 {
 		t.Errorf("labels = %v, want org and build", got.Labels)
 	}
 
