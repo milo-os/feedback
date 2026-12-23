@@ -363,6 +363,8 @@ const (
 	// CategoryLabelPrefix prefixes one label per category, with an empty
 	// value: category.feedback.miloapis.com/deliver.
 	CategoryLabelPrefix = "category.feedback.miloapis.com/"
+	SearchTenantLabel   = "search.miloapis.com/tenant"
+	SearchTenantRoot    = "platform"
 )
 
 // FromSubmissionAnnotation is set by feedback-sync on a post it created from

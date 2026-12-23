@@ -96,6 +96,8 @@ func PostLabels(org string, state v1.PostState, categories []string) map[string]
 	l := map[string]string{
 		v1.LabelOrg:   strings.ToLower(org),
 		v1.LabelState: string(state),
+
+		v1.SearchTenantLabel: v1.SearchTenantRoot,
 	}
 	for _, c := range categories {
 		l[v1.CategoryLabelPrefix+c] = ""

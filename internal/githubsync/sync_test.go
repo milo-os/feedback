@@ -535,6 +535,7 @@ func TestSyncCreatesThenSkipsNoOps(t *testing.T) {
 		v1.LabelState:                      "in-progress",
 		v1.CategoryLabelPrefix + "build":   "",
 		v1.CategoryLabelPrefix + "deliver": "",
+		v1.SearchTenantLabel:               "platform",
 	}
 	if !sameLabels(p.Labels, wantLabels) {
 		t.Errorf("labels = %v, want %v", p.Labels, wantLabels)
@@ -621,6 +622,7 @@ func TestSyncUpdates(t *testing.T) {
 		v1.LabelState:                    "shipped",
 		v1.CategoryLabelPrefix + "build": "",
 		v1.LabelStage:                    "picked-up",
+		v1.SearchTenantLabel:             "platform",
 	}
 	if !sameLabels(p.Labels, wantLabels) {
 		t.Errorf("labels = %v, want %v", p.Labels, wantLabels)

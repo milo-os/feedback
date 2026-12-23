@@ -136,6 +136,7 @@ func TestPostLabels(t *testing.T) {
 		v1.LabelState:                      "in-progress",
 		v1.CategoryLabelPrefix + "build":   "",
 		v1.CategoryLabelPrefix + "connect": "",
+		v1.SearchTenantLabel:               "platform",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("PostLabels() = %v, want %v", got, want)

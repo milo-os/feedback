@@ -252,7 +252,7 @@ func removeMirror[T client.Object](ctx context.Context, s *Syncer, k mirrorKind[
 func mirrorLabels(labels map[string]string) map[string]string {
 	out := map[string]string{}
 	for k, v := range labels {
-		if k == v1.LabelOrg || strings.HasPrefix(k, v1.CategoryLabelPrefix) {
+		if k == v1.LabelOrg || k == v1.SearchTenantLabel || strings.HasPrefix(k, v1.CategoryLabelPrefix) {
 			out[k] = v
 		}
 	}

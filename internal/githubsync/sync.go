@@ -614,6 +614,7 @@ func (s *Syncer) markMoved(ctx context.Context, name, target string) (Result, er
 	}
 	labels := syncLabels(post.Labels)
 	labels[v1.LabelState] = string(v1.PostStateClosed)
+	labels[v1.SearchTenantLabel] = v1.SearchTenantRoot
 	st := fromPost(&post.Status)
 	st.State = v1.PostStateClosed
 	st.MergedInto = target
@@ -657,7 +658,7 @@ func (s *Syncer) remove(ctx context.Context, name, why string) (Result, error) {
 func syncLabels(labels map[string]string) map[string]string {
 	out := map[string]string{}
 	for k, v := range labels {
-		if k == v1.LabelOrg || k == v1.LabelState || strings.HasPrefix(k, v1.CategoryLabelPrefix) {
+		if k == v1.LabelOrg || k == v1.LabelState || k == v1.SearchTenantLabel || strings.HasPrefix(k, v1.CategoryLabelPrefix) {
 			out[k] = v
 		}
 	}
