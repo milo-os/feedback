@@ -35,6 +35,50 @@ type fakeAPI struct {
 	uploads   []string
 	uploadErr error
 	createErr error
+
+	// What staff see across every user. staffErr fails the votes list, and
+	// submissionsErr the submissions list.
+	staffVotes       []v1.Vote
+	staffFollows     []v1.Subscription
+	staffSubmissions []v1.Submission
+	reviews          []v1.SubmissionReview
+	reviewsErr       error
+	members          map[string][]string
+	staffErr         error
+	submissionsErr   error
+	// askedFor records the user of each staff list.
+	askedFor []string
+}
+
+func (f *fakeAPI) allVotes(_ context.Context, user string) ([]v1.Vote, error) {
+	f.askedFor = append(f.askedFor, user)
+	return slices.Clone(f.staffVotes), f.staffErr
+}
+
+func (f *fakeAPI) allSubscriptions(_ context.Context, user string) ([]v1.Subscription, error) {
+	f.askedFor = append(f.askedFor, user)
+	return slices.Clone(f.staffFollows), nil
+}
+
+func (f *fakeAPI) allSubmissions(_ context.Context, user string) ([]v1.Submission, error) {
+	f.askedFor = append(f.askedFor, user)
+	return slices.Clone(f.staffSubmissions), f.submissionsErr
+}
+
+func (f *fakeAPI) allSubmissionReviews(context.Context) ([]v1.SubmissionReview, error) {
+	return f.reviews, f.reviewsErr
+}
+
+func (f *fakeAPI) platformPost(ctx context.Context, name string) (*v1.Post, error) {
+	return f.getPost(ctx, name)
+}
+
+func (f *fakeAPI) organizationMembers(_ context.Context, organization string) ([]string, error) {
+	ids, ok := f.members[organization]
+	if !ok {
+		return nil, errNotFound
+	}
+	return ids, nil
 }
 
 func newFake(posts ...v1.Post) *fakeAPI {

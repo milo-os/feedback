@@ -36,18 +36,20 @@ func TestCommandTree(t *testing.T) {
 		t.Errorf("root command %q and manifest %q must both be %q", root.Name(), pluginManifest().Name, pluginName)
 	}
 	for path, flags := range map[string][]string{
-		"search":          {"limit"},
-		"list":            {"status", "category", "stage", "github-org", "sort", "all", "limit"},
-		"show":            nil,
-		"vote":            nil,
-		"unvote":          nil,
-		"follow":          nil,
-		"unfollow":        nil,
-		"submit":          {"title", "body", "body-file", "kind", "attach", "yes"},
-		"mine":            nil,
-		"security report": {"title", "body", "body-file", "affected", "steps", "steps-file", "impact", "credit-name", "credit-url", "attach", "yes"},
-		"security list":   nil,
-		"security show":   nil,
+		"search":             {"limit"},
+		"list":               {"status", "category", "stage", "github-org", "sort", "all", "limit"},
+		"show":               nil,
+		"vote":               nil,
+		"unvote":             nil,
+		"follow":             nil,
+		"unfollow":           nil,
+		"submit":             {"title", "body", "body-file", "kind", "attach", "yes"},
+		"mine":               nil,
+		"security report":    {"title", "body", "body-file", "affected", "steps", "steps-file", "impact", "credit-name", "credit-url", "attach", "yes"},
+		"security list":      nil,
+		"security show":      nil,
+		"staff user":         nil,
+		"staff organization": nil,
 	} {
 		cmd, _, err := root.Find(strings.Fields(path))
 		if err != nil || cmd.CommandPath() != pluginName+" "+path {
