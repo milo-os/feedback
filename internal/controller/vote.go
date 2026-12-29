@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -28,6 +29,9 @@ const (
 	OrphanRetention = 30 * 24 * time.Hour
 	// lookupTimeout bounds the Milo lookups for one vote.
 	lookupTimeout = 5 * time.Second
+	// lookupRetry is how long a vote waits to look its voter's organizations
+	// up again after Milo couldn't answer.
+	lookupRetry = 5 * time.Minute
 )
 
 // VoteReconciler follows the post for each new voter, records the voter's
@@ -59,9 +63,12 @@ func (r *VoteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 			return ctrl.Result{}, err
 		}
 	}
-	if vote.Status.Subscribed || post.Status.MergedInto != "" {
-		// Done, or MergeReconciler moves it.
+	if post.Status.MergedInto != "" {
+		// MergeReconciler moves it.
 		return ctrl.Result{}, nil
+	}
+	if vote.Status.Subscribed {
+		return r.retryLookup(ctx, &vote)
 	}
 
 	sub := &v1.Subscription{
@@ -73,29 +80,53 @@ func (r *VoteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	}
 
 	vote.Status.Subscribed = true
-	if r.Users != nil {
-		r.lookup(ctx, &vote)
+	var res ctrl.Result
+	if r.Users != nil && !r.lookup(ctx, &vote) {
+		res.RequeueAfter = lookupRetry
 	}
-	return ctrl.Result{}, r.Status().Update(ctx, &vote)
+	return res, r.Status().Update(ctx, &vote)
 }
 
-// lookup records the voter's organizations and GitHub username. Failures are
-// logged and the vote is recorded without them.
-func (r *VoteReconciler) lookup(ctx context.Context, vote *v1.Vote) {
+// retryLookup looks the voter up again when a followed vote has no
+// organizations, so a lookup that failed doesn't leave the vote out of its
+// organization's feedback for good. An empty list also means the voter had
+// none; those are looked up again too, but only when something else
+// reconciles the vote, such as the operator starting.
+func (r *VoteReconciler) retryLookup(ctx context.Context, vote *v1.Vote) (ctrl.Result, error) {
+	if r.Users == nil || len(vote.Status.Organizations) > 0 {
+		return ctrl.Result{}, nil
+	}
+	before := vote.Status.DeepCopy()
+	var res ctrl.Result
+	if !r.lookup(ctx, vote) {
+		res.RequeueAfter = lookupRetry
+	}
+	if equality.Semantic.DeepEqual(before, &vote.Status) {
+		return res, nil
+	}
+	return res, r.Status().Update(ctx, vote)
+}
+
+// lookup records the voter's organizations and GitHub username, and reports
+// whether the organizations were read. Failures are logged and leave what the
+// vote already has.
+func (r *VoteReconciler) lookup(ctx context.Context, vote *v1.Vote) bool {
 	l := log.FromContext(ctx)
 	user := vote.Spec.UserRef.Name
 	lctx, cancel := context.WithTimeout(ctx, lookupTimeout)
 	defer cancel()
-	if orgs, err := r.Users.Organizations(lctx, user); err != nil {
-		l.Error(err, "Looking up the voter's organizations failed; recording the vote without them")
+	orgs, orgsErr := r.Users.Organizations(lctx, user)
+	if orgsErr != nil {
+		l.Error(orgsErr, "Looking up the voter's organizations failed; trying again later", "after", lookupRetry)
 	} else {
 		vote.Status.Organizations = orgs
 	}
 	if login, err := r.Users.GitHubLogin(lctx, user); err != nil {
 		l.Error(err, "Looking up the voter's GitHub username failed; a 👍 from them may be counted twice")
-	} else {
+	} else if login != "" {
 		vote.Status.GitHubLogin = login
 	}
+	return orgsErr == nil
 }
 
 // orphaned handles a vote whose post doesn't exist: it marks when the post
