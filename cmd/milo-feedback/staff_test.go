@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	v1 "go.miloapis.com/feedback/pkg/apis/feedback/v1alpha1"
 )
@@ -29,13 +30,16 @@ func followBy(user, post string, day int) v1.Subscription {
 }
 
 func sentBy(user, name, title, org string, day int) v1.Submission {
-	return v1.Submission{ObjectMeta: metav1.ObjectMeta{Name: name, CreationTimestamp: daysIn(day)},
+	return v1.Submission{ObjectMeta: metav1.ObjectMeta{Name: name, UID: uidOf(name), CreationTimestamp: daysIn(day)},
 		Spec: v1.SubmissionSpec{UserRef: v1.UserReference{Name: user}, Kind: v1.SubmissionKindIdea, Title: title, Body: "The body of " + title,
 			Context: v1.SubmissionContext{Organization: org, Project: org + "-web"}}}
 }
 
+func uidOf(name string) types.UID { return types.UID("uid-" + name) }
+
 func checked(name string, security bool) v1.SubmissionReview {
-	return v1.SubmissionReview{ObjectMeta: metav1.ObjectMeta{Name: name},
+	return v1.SubmissionReview{ObjectMeta: metav1.ObjectMeta{Name: name,
+		OwnerReferences: []metav1.OwnerReference{{Kind: "Submission", Name: name, UID: uidOf(name)}}},
 		Status: v1.SubmissionReviewStatus{Triage: &v1.SubmissionTriage{LikelySecurityIssue: security}}}
 }
 
@@ -154,7 +158,12 @@ func TestStaffWithholdsUncheckedText(t *testing.T) {
 	s := sentBy("ann", name, "Token leak", "acme", 1)
 	s.Status = v1.SubmissionStatus{Phase: v1.SubmissionPhaseRejected, Reason: reason}
 	f.staffSubmissions = []v1.Submission{s}
-	for _, reviews := range [][]v1.SubmissionReview{nil, {checked(name, true)}} {
+	// Left behind by a deleted submission of the same name.
+	stale := checked(name, false)
+	stale.OwnerReferences[0].UID = "uid-deleted"
+	unowned := checked(name, false)
+	unowned.OwnerReferences = nil
+	for _, reviews := range [][]v1.SubmissionReview{nil, {checked(name, true)}, {stale}, {unowned}} {
 		f.reviews = reviews
 		for _, format := range []string{"table", "json", "yaml"} {
 			r := run(t, f, nil, "staff", "organization", "acme", "-o", format)
