@@ -97,12 +97,15 @@ Showing 2 of 154 posts. Use --limit 0 for all of them.
   feedback. They list the submissions, and the posts voted for or followed,
   with where each one stands.
   - An organization covers everything from its current members, plus older
-    votes and feedback recorded against it from people who aren't members now
-    (`formerMember` in JSON). Someone in two organizations counts for both.
-  - A submission's title, organization and project are only printed once the
-    security check has passed it, because a terminal's output often goes to
-    scripts and AI agents. Read the others in the staff portal. Its body is
-    never printed.
+    votes and feedback that name it from people who aren't members now, who
+    are marked (`notAMemberNow` in JSON). Feedback names whatever organization
+    its sender's client filled in, so treat theirs as unconfirmed. Someone in
+    two organizations counts for both.
+  - What a submission says is only printed once the security check has passed
+    it, because a terminal's output often goes to scripts and AI agents. That
+    covers its title, organization, project, the reason it was rejected for,
+    and its name if the sender chose it. Read the others in the staff portal.
+    Its body is never printed.
   - Staff who can read votes but not submissions still see the posts.
   - Security reports are never included.
 - **Output.** `-o json` and `-o yaml` print summaries with stable field

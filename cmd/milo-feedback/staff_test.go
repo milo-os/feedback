@@ -58,8 +58,10 @@ func staffFake() *fakeAPI {
 		sentBy("bo", "sub-ccccc", "Side project wish", "side", 3),
 		sentBy("bo", "sub-ddddd", "Not looked at", "unchecked-org", 4),
 		sentBy("stranger", "sub-eeeee", "Somebody else's", "other", 5),
+		// Anyone can name acme in what they send.
+		sentBy("outsider", "sub-fffff", "Claims to be acme", "acme", 0),
 	}
-	f.reviews = []v1.SubmissionReview{checked("sub-aaaaa", false), checked("sub-bbbbb", true), checked("sub-ccccc", false), {ObjectMeta: metav1.ObjectMeta{Name: "sub-ddddd"}}}
+	f.reviews = []v1.SubmissionReview{checked("sub-aaaaa", false), checked("sub-bbbbb", true), checked("sub-ccccc", false), checked("sub-fffff", false), {ObjectMeta: metav1.ObjectMeta{Name: "sub-ddddd"}}}
 	return f
 }
 
@@ -87,6 +89,7 @@ func TestStaffOrganization(t *testing.T) {
 		"Feedback they sent", "sub-ddddd", "not checked for security yet", "bo",
 		"sub-ccccc", "in review", "Side project wish", "side",
 		"sub-bbbbb", "may be a security issue", "sub-aaaaa", "Private networks",
+		"sub-fffff", "Claims to be acme", "outsider (not a member now)",
 		"Posts they voted for or follow", bareMet, "planning", "(hidden)", wildcard, "in-progress", "requested", "2", "1", "Wildcard hostnames",
 		"datum-cloud.gone.1", "no longer exists")
 	noneOf(t, r.out, "Leaked tokens", "Not looked at", "unchecked-org", "The body of", "stranger", "Somebody else's", probes)
@@ -96,15 +99,20 @@ func TestStaffOrganization(t *testing.T) {
 	if err := json.Unmarshal([]byte(r.out), &got); err != nil || r.err != nil {
 		t.Fatal(err, r.err)
 	}
-	if len(got.Submissions) != 4 || len(got.Posts) != 3 || got.Organization != "acme" {
+	if len(got.Submissions) != 5 || len(got.Posts) != 3 || got.Organization != "acme" {
 		t.Fatalf("report = %+v", got)
 	}
-	want := []accountPerson{{User: "ann", Voted: true, Following: true}, {User: "left", Voted: true, FormerMember: true}}
+	want := []accountPerson{{User: "ann", Voted: true, Following: true}, {User: "left", Voted: true, NotAMemberNow: true}}
 	if people := got.Posts[1].People; len(people) != 2 || people[0] != want[0] || people[1] != want[1] {
 		t.Errorf("people = %+v, want %+v", people, want)
 	}
 	if s := got.Submissions[0]; s.SecurityCheck != checkNotChecked || s.Title != "" || s.Organization != "" || s.Project != "" {
 		t.Errorf("unchecked submission = %+v", s)
+	}
+	for i, s := range got.Submissions {
+		if s.NotAMemberNow != (i == 4) {
+			t.Errorf("%s from %s: notAMemberNow = %v", s.Name, s.User, s.NotAMemberNow)
+		}
 	}
 	noneOf(t, r.out, "Leaked tokens", "Not looked at", "unchecked-org", "The body of")
 
@@ -136,6 +144,31 @@ func TestStaffUser(t *testing.T) {
 	if r = run(t, f, nil, "staff", "user", "ann"); !strings.Contains(r.out, "Red[31m alert") {
 		t.Errorf("title isn't cleaned: %q", r.out)
 	}
+}
+
+// Nothing that can carry a submission's words is printed before its security
+// check passes, in any format.
+func TestStaffWithholdsUncheckedText(t *testing.T) {
+	const name, reason = "admin-token-in-logs", "The admin token is in the logs"
+	f := staffFake()
+	s := sentBy("ann", name, "Token leak", "acme", 1)
+	s.Status = v1.SubmissionStatus{Phase: v1.SubmissionPhaseRejected, Reason: reason}
+	f.staffSubmissions = []v1.Submission{s}
+	for _, reviews := range [][]v1.SubmissionReview{nil, {checked(name, true)}} {
+		f.reviews = reviews
+		for _, format := range []string{"table", "json", "yaml"} {
+			r := run(t, f, nil, "staff", "organization", "acme", "-o", format)
+			if r.err != nil {
+				t.Fatal(r.err)
+			}
+			noneOf(t, r.out, name, reason, "Token leak", "acme-web")
+			if want := map[string]string{"table": "(withheld)", "json": `"nameWithheld": true`, "yaml": "nameWithheld: true"}[format]; !strings.Contains(r.out, want) {
+				t.Errorf("%s doesn't say the name is withheld:\n%s", format, r.out)
+			}
+		}
+	}
+	f.reviews = []v1.SubmissionReview{checked(name, false)}
+	wantOut(t, run(t, f, nil, "staff", "user", "ann").out, name, "not accepted", "Token leak", reason)
 }
 
 func TestStaffAccess(t *testing.T) {

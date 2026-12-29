@@ -57,19 +57,25 @@ type accountReport struct {
 	Posts []accountPost `json:"posts"`
 }
 
-// accountSubmission is a submission as staff see it in a terminal. Its words,
-// and the organization and project its sender's client filled in, are left out
-// until the security check passes: a terminal's output ends up in scripts,
-// logs and AI agents, and an unchecked submission may describe a
-// vulnerability.
+// accountSubmission is a submission as staff see it in a terminal. Everything
+// its sender wrote or their client filled in is left out until the security
+// check passes: a terminal's output ends up in scripts, logs and AI agents,
+// and an unchecked submission may describe a vulnerability. So is the reason
+// it was rejected for, which can repeat what it says.
 type accountSubmission struct {
-	Name   string `json:"name"`
-	User   string `json:"user"`
-	Kind   string `json:"kind"`
-	SentAt string `json:"sentAt"`
-	Phase  string `json:"phase"`
-	Reason string `json:"reason,omitempty"`
-	Post   string `json:"post,omitempty"`
+	// Name is left out, and NameWithheld set, when the sender chose it and
+	// the security check hasn't passed.
+	Name         string `json:"name,omitempty"`
+	NameWithheld bool   `json:"nameWithheld,omitempty"`
+	User         string `json:"user"`
+	// NotAMemberNow says the sender isn't in the organization that was asked
+	// about. Their client named it, and nothing checks that.
+	NotAMemberNow bool   `json:"notAMemberNow,omitempty"`
+	Kind          string `json:"kind"`
+	SentAt        string `json:"sentAt"`
+	Phase         string `json:"phase"`
+	Reason        string `json:"reason,omitempty"`
+	Post          string `json:"post,omitempty"`
 	// SecurityCheck is passed, flagged or not-checked.
 	SecurityCheck string `json:"securityCheck"`
 	Title         string `json:"title,omitempty"`
@@ -98,9 +104,9 @@ type accountPerson struct {
 	User      string `json:"user"`
 	Voted     bool   `json:"voted"`
 	Following bool   `json:"following"`
-	// FormerMember says the vote was recorded against the organization, but
+	// NotAMemberNow says the vote was recorded against the organization, but
 	// the user isn't in it now.
-	FormerMember bool `json:"formerMember,omitempty"`
+	NotAMemberNow bool `json:"notAMemberNow,omitempty"`
 }
 
 // account is whose feedback to show: one user, or an organization and its
@@ -119,6 +125,11 @@ func (a account) ownsVote(v *v1.Vote) bool {
 		return v.Spec.UserRef.Name == a.user
 	}
 	return a.members[v.Spec.UserRef.Name] || slices.Contains(v.Status.Organizations, a.organization)
+}
+
+// outsider reports whether the user isn't in the organization now.
+func (a account) outsider(user string) bool {
+	return a.organization != "" && !a.members[user]
 }
 
 func (a account) ownsSubscription(s *v1.Subscription) bool {
@@ -188,9 +199,12 @@ func newStaffOrganizationCommand(out io.Writer, newAPI func() (api, error)) *cob
 for or follow, plus older votes and feedback recorded against it from people
 who aren't members now. Someone in two organizations counts for both.
 
+People who aren't members now are marked. Feedback names whatever organization
+its sender's client filled in, so treat what they sent as unconfirmed.
+
 Feedback a member sent from a different organization says which. That, and a
-submission's title, are only shown once the security check has passed it.
-Security reports are never included.`,
+submission's title and rejection reason, are only shown once the security check
+has passed it. Security reports are never included.`,
 		Example: `  datumctl feedback staff organization acme-x7k2
   datumctl feedback staff organization acme-x7k2 -o json`,
 		Args: cobra.ExactArgs(1),
@@ -283,7 +297,7 @@ func loadAccount(ctx context.Context, client staffAPI, who account) (*accountRep
 		return b.CreationTimestamp.Compare(a.CreationTimestamp.Time)
 	})
 	for i := range subs {
-		report.Submissions = append(report.Submissions, summarizeForStaff(&subs[i], cmp.Or(checks[subs[i].Name], checkNotChecked)))
+		report.Submissions = append(report.Submissions, summarizeForStaff(who, &subs[i], cmp.Or(checks[subs[i].Name], checkNotChecked)))
 	}
 	return report, nil
 }
@@ -298,16 +312,26 @@ func securityCheck(r *v1.SubmissionReview) string {
 	return checkPassed
 }
 
-func summarizeForStaff(s *v1.Submission, check string) accountSubmission {
+// generatedName is the name the API gives a submission whose client didn't
+// name it. Any other was chosen by its sender.
+var generatedName = regexp.MustCompile(`^sub-[a-z0-9]{5}$`)
+
+func summarizeForStaff(who account, s *v1.Submission, check string) accountSubmission {
+	user := s.Spec.UserRef.Name
 	sum := accountSubmission{
-		Name: s.Name, User: s.Spec.UserRef.Name, Kind: string(s.Spec.Kind), SentAt: stamp(s.CreationTimestamp),
-		Phase: string(cmp.Or(s.Status.Phase, v1.SubmissionPhasePendingReview)), Reason: s.Status.Reason, SecurityCheck: check,
+		User: user, NotAMemberNow: who.outsider(user), Kind: string(s.Spec.Kind), SentAt: stamp(s.CreationTimestamp),
+		Phase: string(cmp.Or(s.Status.Phase, v1.SubmissionPhasePendingReview)), SecurityCheck: check,
+	}
+	if check == checkPassed || generatedName.MatchString(s.Name) {
+		sum.Name = s.Name
+	} else {
+		sum.NameWithheld = true
 	}
 	if s.Status.PostRef != nil {
 		sum.Post = s.Status.PostRef.Name
 	}
 	if check == checkPassed {
-		sum.Title = s.Spec.Title
+		sum.Title, sum.Reason = s.Spec.Title, s.Status.Reason
 		sum.Organization, sum.Project = s.Spec.Context.Organization, s.Spec.Context.Project
 	}
 	return sum
@@ -331,7 +355,7 @@ func groupPosts(who account, votes []v1.Vote, follows []v1.Subscription) []accou
 			in.active = at
 		}
 		if in.people[user] == nil {
-			in.people[user] = &accountPerson{User: user, FormerMember: who.organization != "" && !who.members[user]}
+			in.people[user] = &accountPerson{User: user, NotAMemberNow: who.outsider(user)}
 		}
 		return in.people[user]
 	}
@@ -352,8 +376,8 @@ func groupPosts(who account, votes []v1.Vote, follows []v1.Subscription) []accou
 		if !in.active.IsZero() {
 			p.LastActiveAt = in.active.UTC().Format(time.RFC3339)
 		}
-		for _, who := range in.people {
-			p.People = append(p.People, *who)
+		for _, person := range in.people {
+			p.People = append(p.People, *person)
 		}
 		slices.SortFunc(p.People, func(a, b accountPerson) int { return cmp.Compare(a.User, b.User) })
 		posts = append(posts, p)
@@ -436,13 +460,21 @@ func printAccount(out io.Writer, r *accountReport) error {
 			if s.SecurityCheck != checkPassed {
 				title = withheld[s.SecurityCheck]
 			}
-			row := []string{s.Name, day(s.SentAt), cmp.Or(phaseLabels[s.Phase], s.Phase), title, dash(outcome)}
+			name := s.Name
+			if s.NameWithheld {
+				name = "(withheld)"
+			}
+			row := []string{name, day(s.SentAt), cmp.Or(phaseLabels[s.Phase], s.Phase), title, dash(outcome)}
 			if r.Organization != "" {
 				from := ""
 				if s.Organization != r.Organization {
 					from = truncate(printable(s.Organization), 48)
 				}
-				row = append(row, s.User, dash(from))
+				user := s.User
+				if s.NotAMemberNow {
+					user += " (not a member now)"
+				}
+				row = append(row, user, dash(from))
 			}
 			rows = append(rows, row)
 		}
