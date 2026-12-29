@@ -22,6 +22,7 @@ datumctl plugin install milo-os/feedback
 | `datumctl feedback mine` | Shows the feedback you sent and the posts you follow |
 | `datumctl feedback security report` | Sends a private vulnerability report to the Security Team |
 | `datumctl feedback security list` / `show <report>` | Shows your reports and what the Security Team said |
+| `datumctl feedback staff user <user-id>` / `organization <name>` | For Datum staff: shows what a user or an organization sent, voted for and follows |
 
 A post is named `<org>.<repo>.<number>` after its GitHub issue, such as
 `datum-cloud.enhancements.913`. Commands also take
@@ -55,8 +56,8 @@ datum-cloud.enhancements.913   12      yes     in-progress   picked-up   Wildcar
 Showing 2 of 154 posts. Use --limit 0 for all of them.
 ```
 
-- **It's all yours.** Every command runs as your datumctl session in your own
-  user context in Milo. You see every public post, and only your own votes,
+- **It's all yours.** Every command except `staff` runs as your datumctl
+  session in your own user context in Milo. You see every public post, and only your own votes,
   follows, feedback and reports. `--org` and `--project` only record where
   feedback was sent from.
 - **`list`** leaves out posts that have shipped or been closed unless you pass
@@ -92,6 +93,21 @@ Showing 2 of 154 posts. Use --limit 0 for all of them.
   other customers' data. At a terminal it asks before sending; with no
   terminal it sends and marks the report as filed by an agent
   (`context.filedByAgent`), so the Security Team knows.
+- **`staff user`** and **`staff organization`** need Datum staff access to
+  feedback. They list the submissions, and the posts voted for or followed,
+  with where each one stands.
+  - An organization covers everything from its current members, plus older
+    votes and feedback that name it from people who aren't members now, who
+    are marked (`notAMemberNow` in JSON). Feedback names whatever organization
+    its sender's client filled in, so treat theirs as unconfirmed. Someone in
+    two organizations counts for both.
+  - What a submission says is only printed once the security check has passed
+    it, because a terminal's output often goes to scripts and AI agents. That
+    covers its title, organization, project, the reason it was rejected for,
+    and its name if the sender chose it. Read the others in the staff portal.
+    Its body is never printed.
+  - Staff who can read votes but not submissions still see the posts.
+  - Security reports are never included.
 - **Output.** `-o json` and `-o yaml` print summaries with stable field
   names, not the API objects. Questions and progress notes go to stderr.
 - **Exit codes.** 0 for success, 1 for a failure, 2 for a mistake in how the
@@ -109,6 +125,8 @@ active organization and project, and nothing else. The plugin:
   (`/apis/iam.miloapis.com/v1alpha1/users/<id>/control-plane`);
 - reads posts, and reads and writes votes, follows, submissions and reports,
   in that context, where Milo limits everything owned to its owner;
+- reads `staff` lookups at the platform level instead, where only staff have
+  access;
 - searches with a `ResourceSearchQuery` in the same context, then reads each
   post it finds, since the search index holds no votes or delivery stage;
 - uploads attachments to `feedback-uploads`, next to the API

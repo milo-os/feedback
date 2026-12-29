@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -24,10 +25,12 @@ import (
 )
 
 // api is what the commands need from Datum Cloud; tests swap in a fake.
-// Everything is read and written in the caller's own user context, where Milo
-// shows them every visible post and only their own votes, follows,
-// submissions and reports.
+// Everything outside staffAPI is read and written in the caller's own user
+// context, where Milo shows them every visible post and only their own votes,
+// follows, submissions and reports.
 type api interface {
+	staffAPI
+
 	// listPosts lists the posts matching a label selector; "" lists them all.
 	listPosts(ctx context.Context, selector string) ([]v1.Post, error)
 	// getPost returns errNotFound for a post that doesn't exist or is hidden.
@@ -90,6 +93,8 @@ func (e *apiError) Error() string {
 const (
 	feedbackAPI = "/apis/feedback.miloapis.com/v1alpha1"
 	searchAPI   = "/apis/search.miloapis.com/v1alpha1"
+	// resourceManagerAPI has the organizations and their members.
+	resourceManagerAPI = "/apis/resourcemanager.miloapis.com/v1alpha1"
 	// pageSize is how many objects one list request asks for.
 	pageSize = 500
 	// uploadsURLEnv overrides where attachments are uploaded.
@@ -320,13 +325,84 @@ func list[T any](ctx context.Context, c *datumClient, resource, selector string)
 	if err != nil {
 		return nil, err
 	}
+	query := url.Values{}
+	if selector != "" {
+		query.Set("labelSelector", selector)
+	}
+	return listAt[T](ctx, c, base, query)
+}
+
+// listAll reads a resource in the platform's context, for one user or, when
+// user is "", for everyone.
+func listAll[T any](ctx context.Context, c *datumClient, resource, user string) ([]T, error) {
+	query := url.Values{}
+	if user != "" {
+		query.Set("fieldSelector", "spec.userRef.name="+user)
+	}
+	return listAt[T](ctx, c, c.baseURL+feedbackAPI+"/"+resource, query)
+}
+
+func (c *datumClient) allVotes(ctx context.Context, user string) ([]v1.Vote, error) {
+	return listAll[v1.Vote](ctx, c, "votes", user)
+}
+
+func (c *datumClient) allSubscriptions(ctx context.Context, user string) ([]v1.Subscription, error) {
+	return listAll[v1.Subscription](ctx, c, "subscriptions", user)
+}
+
+func (c *datumClient) allSubmissions(ctx context.Context, user string) ([]v1.Submission, error) {
+	return listAll[v1.Submission](ctx, c, resourceSubmissions, user)
+}
+
+func (c *datumClient) allSubmissionReviews(ctx context.Context) ([]v1.SubmissionReview, error) {
+	return listAll[v1.SubmissionReview](ctx, c, "submissionreviews", "")
+}
+
+func (c *datumClient) platformPost(ctx context.Context, name string) (*v1.Post, error) {
+	var post v1.Post
+	if err := c.doJSON(ctx, http.MethodGet, c.baseURL+feedbackAPI+"/posts/"+url.PathEscape(name), nil, &post); err != nil {
+		return nil, describeError(err)
+	}
+	return &post, nil
+}
+
+func (c *datumClient) organizationMembers(ctx context.Context, organization string) ([]string, error) {
+	type membership struct {
+		Spec struct {
+			UserRef struct {
+				Name string `json:"name"`
+			} `json:"userRef"`
+		} `json:"spec"`
+	}
+	// The organization's own context refuses staff who aren't in it, so this
+	// reads its namespace on the platform.
+	base := c.baseURL + resourceManagerAPI
+	memberships, err := listAt[membership](ctx, c, base+"/namespaces/organization-"+url.PathEscape(organization)+"/organizationmemberships", url.Values{})
+	if err != nil {
+		return nil, err
+	}
+	if len(memberships) == 0 {
+		// The namespace of an organization that doesn't exist is just empty.
+		if err := c.doJSON(ctx, http.MethodGet, base+"/organizations/"+url.PathEscape(organization), nil, nil); err != nil {
+			return nil, describeError(err)
+		}
+	}
+	var ids []string
+	for _, m := range memberships {
+		if m.Spec.UserRef.Name != "" {
+			ids = append(ids, m.Spec.UserRef.Name)
+		}
+	}
+	return ids, nil
+}
+
+// listAt reads every page of the list at a URL.
+func listAt[T any](ctx context.Context, c *datumClient, base string, query url.Values) ([]T, error) {
 	var all []T
 	cont := ""
 	for {
-		q := url.Values{"limit": {fmt.Sprint(pageSize)}}
-		if selector != "" {
-			q.Set("labelSelector", selector)
-		}
+		q := maps.Clone(query)
+		q.Set("limit", fmt.Sprint(pageSize))
 		if cont != "" {
 			q.Set("continue", cont)
 		}
@@ -597,9 +673,9 @@ func describeError(err error) error {
 		return errExists
 	case http.StatusForbidden:
 		if msg == "" {
-			return errors.New("you don't have access to feedback with this account")
+			msg = "you don't have access to feedback with this account"
 		}
-		return errors.New(msg)
+		return &forbiddenError{msg}
 	case http.StatusTooManyRequests:
 		if msg == "" {
 			msg = "too many requests"
@@ -614,6 +690,13 @@ func describeError(err error) error {
 	}
 	return err
 }
+
+// forbiddenError is a refusal, worded by the server.
+type forbiddenError struct{ msg string }
+
+func (e *forbiddenError) Error() string { return e.msg }
+
+func (e *forbiddenError) Is(target error) bool { return target == errForbidden }
 
 // describeUploadError words a feedback-uploads failure about the file.
 func describeUploadError(err error, name string) error {

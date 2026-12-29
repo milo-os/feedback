@@ -60,6 +60,7 @@ Security problems have their own, private track: "datumctl feedback security".`
 		newSubmitCommand(out, newAPI, t),
 		newMineCommand(out, newAPI),
 		newSecurityCommand(out, newAPI, t),
+		newStaffCommand(out, newAPI),
 	)
 	return root
 }

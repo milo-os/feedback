@@ -127,6 +127,22 @@ func noPost(name string) error {
 // getPosts reads posts by name, a few at a time, keeping their order and
 // leaving out any that no longer exist.
 func getPosts(ctx context.Context, client api, names []string) ([]v1.Post, error) {
+	got, err := readEach(names, func(name string) (*v1.Post, error) { return client.getPost(ctx, name) })
+	if err != nil {
+		return nil, err
+	}
+	var out []v1.Post
+	for _, p := range got {
+		if p != nil {
+			out = append(out, *p)
+		}
+	}
+	return out, nil
+}
+
+// readEach reads posts by name, a few at a time. The result has one entry for
+// each name, nil for a post that isn't there.
+func readEach(names []string, read func(name string) (*v1.Post, error)) ([]*v1.Post, error) {
 	got := make([]*v1.Post, len(names))
 	errs := make([]error, len(names))
 	var wg sync.WaitGroup
@@ -135,21 +151,19 @@ func getPosts(ctx context.Context, client api, names []string) ([]v1.Post, error
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			got[i], errs[i] = client.getPost(ctx, name)
+			got[i], errs[i] = read(name)
 		})
 	}
 	wg.Wait()
-	var out []v1.Post
-	for i := range names {
+	for i, err := range errs {
 		switch {
-		case errors.Is(errs[i], errNotFound):
-		case errs[i] != nil:
-			return nil, errs[i]
-		default:
-			out = append(out, *got[i])
+		case errors.Is(err, errNotFound):
+			got[i] = nil
+		case err != nil:
+			return nil, err
 		}
 	}
-	return out, nil
+	return got, nil
 }
 
 // labelValue is what a label selector value or a category name may be.
