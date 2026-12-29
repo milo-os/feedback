@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/spf13/cobra"
+	"k8s.io/apimachinery/pkg/types"
 
 	v1 "go.miloapis.com/feedback/pkg/apis/feedback/v1alpha1"
 )
@@ -289,17 +290,29 @@ func loadAccount(ctx context.Context, client staffAPI, who account) (*accountRep
 	if err != nil {
 		return nil, staffError("reading the security checks", err)
 	}
-	checks := make(map[string]string, len(reviews))
+	checks := make(map[submissionID]string, len(reviews))
 	for i := range reviews {
-		checks[reviews[i].Name] = securityCheck(&reviews[i])
+		for _, owner := range reviews[i].OwnerReferences {
+			if owner.Kind == "Submission" {
+				checks[submissionID{owner.Name, owner.UID}] = securityCheck(&reviews[i])
+			}
+		}
 	}
 	slices.SortStableFunc(subs, func(a, b v1.Submission) int {
 		return b.CreationTimestamp.Compare(a.CreationTimestamp.Time)
 	})
 	for i := range subs {
-		report.Submissions = append(report.Submissions, summarizeForStaff(who, &subs[i], cmp.Or(checks[subs[i].Name], checkNotChecked)))
+		report.Submissions = append(report.Submissions, summarizeForStaff(who, &subs[i], cmp.Or(checks[submissionID{subs[i].Name, subs[i].UID}], checkNotChecked)))
 	}
 	return report, nil
+}
+
+// submissionID tells a submission from an earlier one with the same name. A
+// deleted submission's review can outlive it for a moment, and what it says
+// isn't about the new one.
+type submissionID struct {
+	name string
+	uid  types.UID
 }
 
 func securityCheck(r *v1.SubmissionReview) string {
