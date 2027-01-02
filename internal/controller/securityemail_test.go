@@ -3,6 +3,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"errors"
 	htmltemplate "html/template"
 	"maps"
 	"os"
@@ -20,6 +21,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/yaml"
 
 	v1 "go.miloapis.com/feedback/pkg/apis/feedback/v1alpha1"
@@ -51,6 +53,18 @@ func securityReport(steps ...v1.SecurityTimelineEntry) *v1.SecurityReport {
 
 func securityEmails(t *testing.T, now time.Time, cfg SecurityEmail, rep *v1.SecurityReport) map[string]*unstructured.Unstructured {
 	t.Helper()
+	r := newSecurityEmailer(t, now, cfg, rep, interceptor.Funcs{})
+	// Twice: a second run must find what the first sent.
+	for range 2 {
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: rep.Name}}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+	}
+	return sentSecurityEmails(t, r)
+}
+
+func newSecurityEmailer(t *testing.T, now time.Time, cfg SecurityEmail, rep *v1.SecurityReport, funcs interceptor.Funcs) *SecurityEmailReconciler {
+	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := v1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
@@ -58,17 +72,17 @@ func securityEmails(t *testing.T, now time.Time, cfg SecurityEmail, rep *v1.Secu
 	mapper := meta.NewDefaultRESTMapper(nil)
 	mapper.Add(emailGVK, meta.RESTScopeNamespace)
 	mapper.Add(v1.SchemeGroupVersion.WithKind("SecurityReport"), meta.RESTScopeRoot)
-	c := fake.NewClientBuilder().WithScheme(scheme).WithRESTMapper(mapper).WithObjects(rep).Build()
-	r := &SecurityEmailReconciler{Client: c, Options: Options{Now: func() time.Time { return now }}, Email: cfg}
-	// Twice: a second run must find what the first sent.
-	for range 2 {
-		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: rep.Name}}); err != nil {
-			t.Fatalf("Reconcile: %v", err)
-		}
-	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithRESTMapper(mapper).WithObjects(rep).WithInterceptorFuncs(funcs).Build()
+	return &SecurityEmailReconciler{Client: c, Options: Options{Now: func() time.Time { return now }}, Email: cfg}
+}
+
+// sentSecurityEmails is every Email r created, by what its name adds to the
+// report's.
+func sentSecurityEmails(t *testing.T, r *SecurityEmailReconciler) map[string]*unstructured.Unstructured {
+	t.Helper()
 	list := &unstructured.UnstructuredList{}
 	list.SetGroupVersionKind(emailGVK)
-	if err := c.List(context.Background(), list, client.InNamespace("milo-system")); err != nil {
+	if err := r.List(context.Background(), list, client.InNamespace("milo-system")); err != nil {
 		t.Fatal(err)
 	}
 	out := map[string]*unstructured.Unstructured{}
@@ -157,6 +171,30 @@ func TestSecurityEmailPhases(t *testing.T) {
 func TestSecurityEmailOldUnreadReport(t *testing.T) {
 	got := securityEmails(t, reportedAt.AddDate(0, 1, 0), securityOn, securityReport(step(v1.SecurityReportPhaseReceived, 0, "")))
 	wantEmails(t, got, "team")
+}
+
+// A team email Milo refuses doesn't hold back the reporter's, and is retried.
+func TestSecurityEmailTeamAddressFails(t *testing.T) {
+	refuse := true
+	rep := securityReport(step(v1.SecurityReportPhaseReceived, 0, ""))
+	r := newSecurityEmailer(t, reportedAt, securityOn, rep, interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if refuse && strings.HasSuffix(obj.GetName(), "-team") {
+				return errors.New("invalid email address")
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: rep.Name}}
+	if _, err := r.Reconcile(context.Background(), req); err == nil {
+		t.Fatal("Reconcile succeeded, want the error so it is retried")
+	}
+	wantEmails(t, sentSecurityEmails(t, r), "0-received")
+	refuse = false
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	wantEmails(t, sentSecurityEmails(t, r), "team", "0-received")
 }
 
 func TestSecurityEmailExternalReporter(t *testing.T) {

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -81,18 +82,19 @@ func (r *SecurityEmailReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, nil
 	}
 
-	// However old it is, a report nobody has picked up is still news.
+	// However old it is, a report nobody has picked up is still news. If this
+	// email fails, say because the address is mistyped, the reporter still
+	// gets theirs, and the error retries this one.
+	var teamErr error
 	if rep.Status.Phase == v1.SecurityReportPhaseReceived {
 		link := strings.TrimRight(r.Email.StaffPortalURL, "/") + "/customers/feedback/security/" + url.PathEscape(rep.Name)
-		if err := r.send(ctx, &rep, "team", securityTeamTemplate,
-			map[string]any{"emailAddress": r.Email.TeamAddress}, []any{variable("ReportURL", link)}); err != nil {
-			return ctrl.Result{}, err
-		}
+		teamErr = r.send(ctx, &rep, "team", securityTeamTemplate,
+			map[string]any{"emailAddress": r.Email.TeamAddress}, []any{variable("ReportURL", link)})
 	}
 
 	to, external := reporterRecipient(&rep)
 	if to == nil {
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, teamErr
 	}
 	oldest := r.now().Add(-SecurityEmailWindow)
 	for i, e := range rep.Status.Timeline {
@@ -118,10 +120,11 @@ func (r *SecurityEmailReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 		suffix := strconv.Itoa(i) + "-" + strings.ToLower(string(e.Phase))
 		if err := r.send(ctx, &rep, suffix, template, to, vars); err != nil {
-			return ctrl.Result{}, err
+			// Stop here, so the reporter's emails arrive in order.
+			return ctrl.Result{}, errors.Join(teamErr, err)
 		}
 	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, teamErr
 }
 
 // reporterRecipient is who a report's updates go to, and whether they have
