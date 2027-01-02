@@ -43,6 +43,8 @@ spec:
         - --webhook-cert-dir=/etc/kubernetes/pki/webhook
         - --attachments-bucket=$(ATTACHMENTS_BUCKET)
         - --portal-url=$(PORTAL_URL)
+        - --security-email=$(SECURITY_EMAIL)
+        - --staff-portal-url=$(STAFF_PORTAL_URL)
         - --zap-encoder=json
         env:
         - name: ATTACHMENTS_BUCKET
@@ -55,6 +57,16 @@ spec:
             configMapKeyRef:
               name: feedback-config
               key: portal-url
+        - name: SECURITY_EMAIL
+          valueFrom:
+            configMapKeyRef:
+              name: feedback-config
+              key: security-email
+        - name: STAFF_PORTAL_URL
+          valueFrom:
+            configMapKeyRef:
+              name: feedback-config
+              key: staff-portal-url
         - name: POD_NAMESPACE
           valueFrom:
             fieldRef:

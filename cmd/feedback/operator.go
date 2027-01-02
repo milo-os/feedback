@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"time"
@@ -46,6 +47,7 @@ type operatorOptions struct {
 	attachmentsBucket       string
 	attachmentRetention     time.Duration
 	digest                  controller.DigestEmail
+	security                controller.SecurityEmail
 }
 
 func newOperatorCommand() *cobra.Command {
@@ -72,7 +74,10 @@ func newOperatorCommand() *cobra.Command {
 	f.StringVar(&o.attachmentsBucket, "attachments-bucket", "", "Bucket URL for attachments, shared with feedback-uploads. Empty refuses attachments.")
 	f.DurationVar(&o.attachmentRetention, "attachment-retention", controller.DefaultAttachmentRetention, "How long a submission keeps its attachments after its decision; then the operator deletes them and the submission stays. 0 keeps them until the submission is deleted.")
 	f.IntVar(&o.digest.Hour, "digest-hour", 15, "UTC hour of the day the daily digest emails are sent at, 0 to 23.")
-	f.StringVar(&o.digest.PortalURL, "portal-url", "", "The cloud portal's address, e.g. https://cloud.datum.net. Digest emails link into it. Empty sends no digest emails.")
+	f.StringVar(&o.digest.PortalURL, "portal-url", "", "The cloud portal's address, e.g. https://cloud.datum.net. Digest emails and reporters' security report emails link into it. Empty sends no digest emails.")
+	f.StringVar(&o.security.TeamAddress, "security-email", "", "Address told about each new security report, with a link and nothing from the report. Empty sends no security report emails, to reporters either.")
+	f.StringVar(&o.security.StaffPortalURL, "staff-portal-url", "", "The staff portal's address, e.g. https://staff.datum.net. Needed with --security-email, which links into it.")
+	f.StringVar(&o.security.Namespace, "security-email-namespace", "milo-system", "Milo namespace the security report Emails are created in.")
 	f.StringVar(&o.digest.Namespace, "digest-email-namespace", "milo-system", "Milo namespace the digest Emails are created in.")
 	f.StringVar(&o.digest.Template, "digest-email-template", "feedback-digest", "Name of the digest EmailTemplate.")
 	goFlags := flag.NewFlagSet("zap", flag.ExitOnError)
@@ -92,6 +97,13 @@ func runOperator(o operatorOptions) error {
 	if o.digest.PortalURL == "" {
 		log.Info("No --portal-url; digest emails won't be sent")
 	}
+
+	if o.security.TeamAddress == "" {
+		log.Info("No --security-email; security report emails won't be sent")
+	} else if o.security.StaffPortalURL == "" {
+		return errors.New("--security-email needs --staff-portal-url, which its emails link into")
+	}
+	o.security.PortalURL = o.digest.PortalURL
 
 	miloConfig, err := restConfig(o.miloKubeconfig)
 	if err != nil {
@@ -137,7 +149,7 @@ func runOperator(o operatorOptions) error {
 	if err != nil {
 		return fmt.Errorf("creating Milo user client: %w", err)
 	}
-	if err := controller.Setup(ctx, mgr, controller.Options{Users: users, Files: files, Retention: o.attachmentRetention, Digest: o.digest}); err != nil {
+	if err := controller.Setup(ctx, mgr, controller.Options{Users: users, Files: files, Retention: o.attachmentRetention, Digest: o.digest, Security: o.security}); err != nil {
 		return fmt.Errorf("setting up controllers: %w", err)
 	}
 

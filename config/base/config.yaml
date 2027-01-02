@@ -9,5 +9,12 @@ data:
   # s3-attachments component).
   attachments-bucket: mem://
   # The cloud portal's address, e.g. https://cloud.datum.net. The daily
-  # digest emails link into it. Empty sends no digest emails.
+  # digest emails link into it, and so do the emails to people who send
+  # security reports. Empty sends no digest emails.
   portal-url: ""
+  # The address told about each new security report. Empty sends no security
+  # report emails, to reporters either. Needs staff-portal-url.
+  security-email: ""
+  # The staff portal's address, e.g. https://staff.datum.net. The emails to
+  # security-email link into it.
+  staff-portal-url: ""

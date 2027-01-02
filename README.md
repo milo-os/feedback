@@ -491,6 +491,12 @@ GET  /{submissions|securityreports}/{name}/attachments/{ref}             (staff)
   - It creates the report's `SecurityReportTriage` for the Security Team's private notes.
   - It copies attachments under `security-reports/<name>/` and deletes them with the report.
   - A `Fixed` or `Disclosed` report with public credit gets a `SecurityAcknowledgement` with the name, link, month and severity. It's deleted if that stops being true.
+- **`security-report-email` reconciler:** sends Milo `Email`s from the `feedback-security-report-*` `EmailTemplate`s in `config/milo/notification`.
+  - **The Security Team.** `--security-email` is told about each report waiting in `Received`, with a link to it in the staff portal (`--staff-portal-url`). The email has nothing from the report but its name, in the link.
+  - **The reporter.** They get a receipt, then an email straight away for each phase change, sent to their account or to `spec.reporter.email`.
+  - **Notes and reasons.** Staff outside the Security Team can read the emails Milo sent a user, so someone with an account is told the phase and sent to the cloud portal (`--portal-url`), or given the `datumctl feedback security show` command without one, to read the team's note. Someone without an account has nowhere else to read it, so their email includes it.
+  - **Once.** Each `Email` is named after the report's UID and its timeline entry, so a retry or a restart never sends one twice. The reporter isn't emailed about a phase change more than a week old, so turning the emails on doesn't send old news.
+  - **Off by default.** With no `--security-email` (the `security-email` key of `feedback-config`), none of these are sent.
 - **`move-to-security` reconciler:** carries out `MoveToSecurity` review decisions. It creates a report owned by the submitter, named `<submission>-<submission UID>` and annotated with the submission's name and UID (`feedback.miloapis.com/moved-from-submission`, `-uid`). It reads the report back and checks the name, UID and owner before it copies the attachments and deletes the submission, which takes its review and files with it. If a report it didn't create already has that name, it keeps the submission and its files and sets `Applied=False` with reason `ReportNameTaken` on the review; the move is tried again when a report is deleted. Only the operator can set the moved-from annotations, and they can't change.
 
 ## Audit and activity

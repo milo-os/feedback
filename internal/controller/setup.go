@@ -34,6 +34,9 @@ type Options struct {
 	Retention time.Duration
 	// Digest configures the daily digest email. A zero value doesn't send.
 	Digest DigestEmail
+	// Security configures the emails about security reports. A zero value
+	// doesn't send.
+	Security SecurityEmail
 }
 
 func (o Options) now() time.Time {
@@ -58,6 +61,7 @@ func Setup(ctx context.Context, mgr ctrl.Manager, o Options) error {
 		&SecurityReportReconciler{Client: c, Options: o},
 		&MoveReconciler{Client: c, Options: o},
 		&DigestSendReconciler{Client: c, Options: o, Email: o.Digest},
+		&SecurityEmailReconciler{Client: c, Options: o, Email: o.Security},
 	} {
 		if err := r.SetupWithManager(mgr); err != nil {
 			return err
