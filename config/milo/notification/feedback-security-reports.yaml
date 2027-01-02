@@ -1,0 +1,111 @@
+# The emails about security reports, sent by the operator
+# (internal/controller/securityemail.go).
+#
+# Tells the Security Team's address about a new report. It must never hold
+# anything from the report: the inbox is read by more people than may read
+# reports.
+apiVersion: notification.miloapis.com/v1alpha1
+kind: EmailTemplate
+metadata:
+  name: feedback-security-report-new
+spec:
+  subject: New security report
+  htmlBody: |
+    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5;color:#111;max-width:560px">
+    <p style="margin:0 0 16px">Someone has sent us a security report.</p>
+    <p style="margin:0 0 16px"><a href="{{.ReportURL}}" style="color:#2563eb;text-decoration:underline">Open it in the staff portal</a></p>
+    <p style="margin:24px 0 0;color:#555;font-size:12px">Only the Security Team can open it. Please don't discuss it outside the team.</p>
+    </div>
+  textBody: |
+    Someone has sent us a security report.
+
+    Open it in the staff portal: {{.ReportURL}}
+
+    Only the Security Team can open it. Please don't discuss it outside the team.
+  variables:
+    - name: ReportURL
+      required: true
+      type: url
+---
+# The reporter's receipt. Moved is set when staff moved their feedback to the
+# Security Team, so they never filed a report themselves.
+apiVersion: notification.miloapis.com/v1alpha1
+kind: EmailTemplate
+metadata:
+  name: feedback-security-report-received
+spec:
+  subject: We received your security report
+  htmlBody: |
+    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5;color:#111;max-width:560px">
+    {{if .Moved}}<p style="margin:0 0 16px">Thanks for your feedback. It may describe a security issue, so we've passed it to our Security Team as a private report.</p>{{else}}<p style="margin:0 0 16px">Thanks for your security report. Our Security Team will review it.</p>{{end}}
+    <p style="margin:0 0 16px">We'll email you when its status changes. Please keep the details private until we've fixed it.</p>
+    {{if .Note}}<p style="margin:0 0 16px;white-space:pre-wrap">{{.Note}}</p>{{end}}
+    {{if .ReportsURL}}<p style="margin:0 0 16px"><a href="{{.ReportsURL}}" style="color:#2563eb;text-decoration:underline">See your security reports</a></p>{{end}}
+    {{if .Command}}<p style="margin:0 0 16px">To see the details, run:<br><code>{{.Command}}</code></p>{{end}}
+    </div>
+  textBody: |
+    {{if .Moved}}Thanks for your feedback. It may describe a security issue, so we've passed it to our Security Team as a private report.{{else}}Thanks for your security report. Our Security Team will review it.{{end}}
+
+    We'll email you when its status changes. Please keep the details private until we've fixed it.
+
+    {{if .Note}}{{.Note}}
+
+    {{end}}{{if .ReportsURL}}See your security reports: {{.ReportsURL}}
+    {{end}}{{if .Command}}To see the details, run: {{.Command}}
+    {{end}}
+  variables:
+    - name: Moved
+      required: false
+      type: string
+    - name: Note
+      required: false
+      type: string
+    - name: ReportsURL
+      required: false
+      type: url
+    - name: Command
+      required: false
+      type: string
+---
+# A phase change. Note and Reason are only set for reporters without an
+# account; anyone else reads them on the report.
+apiVersion: notification.miloapis.com/v1alpha1
+kind: EmailTemplate
+metadata:
+  name: feedback-security-report-update
+spec:
+  subject: An update on your security report
+  htmlBody: |
+    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5;color:#111;max-width:560px">
+    <p style="margin:0 0 16px">{{.Update}}</p>
+    {{if .Reason}}<p style="margin:0 0 16px;white-space:pre-wrap">{{.Reason}}</p>{{end}}
+    {{if .Note}}<p style="margin:0 0 16px;white-space:pre-wrap">{{.Note}}</p>{{end}}
+    {{if .ReportsURL}}<p style="margin:0 0 16px"><a href="{{.ReportsURL}}" style="color:#2563eb;text-decoration:underline">See your security reports</a></p>{{end}}
+    {{if .Command}}<p style="margin:0 0 16px">To see the details, run:<br><code>{{.Command}}</code></p>{{end}}
+    </div>
+  textBody: |
+    {{.Update}}
+
+    {{if .Reason}}{{.Reason}}
+
+    {{end}}{{if .Note}}{{.Note}}
+
+    {{end}}{{if .ReportsURL}}See your security reports: {{.ReportsURL}}
+    {{end}}{{if .Command}}To see the details, run: {{.Command}}
+    {{end}}
+  variables:
+    - name: Update
+      required: true
+      type: string
+    - name: Reason
+      required: false
+      type: string
+    - name: Note
+      required: false
+      type: string
+    - name: ReportsURL
+      required: false
+      type: url
+    - name: Command
+      required: false
+      type: string

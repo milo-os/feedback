@@ -1,7 +1,8 @@
-# The daily digest EmailTemplate. The operator's permission to create Emails
+# The daily digest and security report EmailTemplates. The operator's permission to create Emails
 # is in rbac/feedback-operator.yaml.
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 
 resources:
   - feedback-digest.yaml
+  - feedback-security-reports.yaml
